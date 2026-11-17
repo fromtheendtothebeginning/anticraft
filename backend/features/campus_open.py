@@ -344,6 +344,32 @@ def open_grades(request: Request, xnm: str = "", xqm: str = "",
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@router.get("/api/campus-open/jwxt/web", tags=["校园开放接口"])
+def open_jwxt_web(current_user: User = Depends(get_current_user_obj),
+                  db: OrmSession = Depends(get_db)):
+    """内嵌教务网页（评教助手）用：服务器已登录的教务 Cookie + 教务域名。
+
+    服务器模式下手机在外网打不开教务页：客户端把 WebView 代理指向该账号隧道容器的
+    HTTP 代理端口（/api/campus-open/status 里的 session.host + session.http_port），
+    再带上这里下发的 Cookie，网页打开就是登录态，不用在内嵌网页里再登一次。
+    """
+    def run(client, cred):
+        sess = client.jwxt_session
+        if sess is None:
+            raise DektError("未登录教务系统")
+        return {"cookies": dict(sess.cookies), "jwxt_base": client.jxw_base}
+    try:
+        return {"ok": True, "data": _tunnel_data(current_user, db, "jwxt", run)}
+    except _Connecting:
+        return _connecting()
+    except _NeedCaptcha as e:
+        return _need_captcha_payload(e)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @router.get("/api/campus-open/academic", tags=["校园开放接口"])
 def open_academic(current_user: User = Depends(get_current_user_obj),
                   db: OrmSession = Depends(get_db)):
