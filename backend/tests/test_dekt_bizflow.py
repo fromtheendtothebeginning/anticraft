@@ -214,3 +214,62 @@ class ModuleIntegrityTest(unittest.TestCase):
             if e.name and e.name != "campus":
                 self.skipTest("缺第三方依赖 %s（本机没装后端全量依赖）" % e.name)
             raise
+
+
+class GradesPagingTest(unittest.TestCase):
+    """成绩单必须逐页取全：只取第 1 页（15 条）会让「全部学期」缺课、绩点算少。
+
+    这是服务器模式的真实缺口（直连模式早就分页了），绩点计算器直接拿这份列表，
+    所以这里连页大小与总量判断一起锁住。
+    """
+
+    def _client(self, pages):
+        c = DektClient("u1", 1080, FakeCfg())
+        c.jwxt_session = FakeJwxtSession(pages)
+        return c
+
+    def test_collects_all_pages_and_orders_terms(self):
+        page1 = {"totalResult": 3, "items": [
+            {"kcmc": "高等数学", "cj": "92", "xf": "4.0", "jd": "4.2",
+             "kclbmc": "学科专业基础课", "xnmmc": "2026-2027学年", "xqmmc": "第一学期",
+             "xnm": "2026", "xqm": "3"},
+            {"kcmc": "大学英语", "cj": "88", "xf": "3.0", "jd": "3.8",
+             "kclbmc": "通识课", "xnmmc": "2026-2027学年", "xqmmc": "第二学期",
+             "xnm": "2026", "xqm": "12"},
+        ]}
+        page2 = {"totalResult": 3, "items": [
+            {"kcmc": "程序设计基础", "cj": "95", "xf": "4.0", "jd": "4.5",
+             "kclbmc": "学科专业基础课", "xnmmc": "2025-2026学年", "xqmmc": "第一学期",
+             "xnm": "2025", "xqm": "3"},
+        ]}
+        result = self._client([page1, page2]).fetch_grades("25110001")
+        grades = result["grades"]
+        self.assertEqual(len(grades), 3, "第 2 页的课也必须在结果里")
+        # 学期列表要按学年 → 学期真实先后排，「第二学期」不能排到「第一学期」前面
+        terms = [(t["xnmmc"], t["xqm"]) for t in result["terms"]]
+        self.assertEqual(
+            terms,
+            [("2025-2026学年", "3"), ("2026-2027学年", "3"),
+             ("2026-2027学年", "12")],
+        )
+
+    def test_stops_on_short_page_when_total_missing(self):
+        short = {"items": [
+            {"kcmc": "只有一门", "cj": "90", "xf": "2.0", "jd": "4.0"},
+        ]}
+        c = self._client([short])
+        result = c.fetch_grades("25110001")
+        self.assertEqual(len(result["grades"]), 1)
+        self.assertEqual(c.jwxt_session.posts, 1, "短页就该收手，别继续空拉")
+
+
+class FakeJwxtSession:
+    def __init__(self, pages):
+        self.pages = list(pages)
+        self.posts = 0
+
+    def post(self, url, data=None, headers=None, timeout=None, allow_redirects=True):
+        self.posts += 1
+        if not self.pages:
+            raise AssertionError("超出预设的应答数量")
+        return FakeResp({"code": 0, **self.pages.pop(0)})

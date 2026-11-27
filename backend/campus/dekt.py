@@ -22,6 +22,20 @@ _GUID_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
 # 考试时间 kssj，如 2026-06-23(10:15-11:45)
 _KSSJ_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\((\d{1,2}:\d{2})-(\d{1,2}:\d{2})\)")
 
+# 正方学期码 → 先后顺序（第一学期 3 / 第二学期 12 / 短学期 16）
+_XQM_ORDER = {"3": 1, "1": 1, "12": 2, "2": 2, "16": 3}
+
+
+def _term_order(xqm):
+    """学期码排序键：认得的码按约定顺序，认不得的数字码按数值（0 排最前）。"""
+    v = _XQM_ORDER.get(str(xqm).strip())
+    if v is not None:
+        return v
+    try:
+        return int(str(xqm).strip())
+    except (TypeError, ValueError):
+        return 0
+
 
 def readable_course_code(*candidates):
     """课程代码取人类可读的课程号：跳过 GUID 形态的 kcb_id，全部无效时返回空串"""
@@ -734,7 +748,11 @@ class DektClient:
 
     # ==================== 教务系统（成绩，独立登录） ====================
 
-    def _grades_body(self, xnm="", xqm=""):
+    # 正方分页每页条数：按页取全，否则只有第一页 15 门（server 模式成绩单一直缺课）。
+    GRADES_PAGE_SIZE = 100
+    GRADES_MAX_PAGES = 30
+
+    def _grades_body(self, xnm="", xqm="", page=1):
         return {
             "xnm": str(xnm) if xnm else "",
             "xqm": str(xqm) if xqm else "",
@@ -743,8 +761,8 @@ class DektClient:
             "pkey": "",
             "_search": "false",
             "nd": str(int(time.time() * 1000)),
-            "queryModel.showCount": "15",
-            "queryModel.currentPage": "1",
+            "queryModel.showCount": str(self.GRADES_PAGE_SIZE),
+            "queryModel.currentPage": str(page),
             "queryModel.sortName": " ",
             "queryModel.sortOrder": "asc",
             "time": "0",
@@ -836,17 +854,33 @@ class DektClient:
         if not self.jwxt_session:
             raise DektError("未登录教务系统")
         url = self.grades_url + "?doType=query&gnmkdm=N305005"
-        body = self._grades_body(xnm, xqm)
-        resp = _net("教务系统", lambda: self.jwxt_session.post(
-            url, data=body, timeout=30,
-            headers=self._grades_headers(), allow_redirects=False))
-        if resp.status_code == 302:
-            self.jwxt_session = None
-            raise DektError("教务登录已失效，请重新查询")
-        j = self._parse_response(resp)
-        if not isinstance(j, dict) or not isinstance(j.get("items"), list):
-            raise DektError("教务系统查询失败(%s): %s" % (resp.status_code, resp.text[:200]))
-        items = j.get("items") or []
+        # 逐页取全：正方默认每页 15 条，只取第 1 页会让「全部学期」缺课、
+        # 也会让绩点算少（App 的绩点计算器直接拿这份列表）。
+        items = []
+        for page in range(1, self.GRADES_MAX_PAGES + 1):
+            body = self._grades_body(xnm, xqm, page=page)
+            resp = _net("教务系统", lambda: self.jwxt_session.post(
+                url, data=body, timeout=30,
+                headers=self._grades_headers(), allow_redirects=False))
+            if resp.status_code == 302:
+                self.jwxt_session = None
+                raise DektError("教务登录已失效，请重新查询")
+            j = self._parse_response(resp)
+            if not isinstance(j, dict) or not isinstance(j.get("items"), list):
+                raise DektError("教务系统查询失败(%s): %s" %
+                                (resp.status_code, resp.text[:200]))
+            page_items = j.get("items") or []
+            items.extend(page_items)
+            # 学校给了 totalResult 就按总数收手；没给时按「短页」判结束（空页也结束）。
+            try:
+                total = int(str(j.get("totalResult") or j.get("totalCount") or "").strip())
+            except (TypeError, ValueError):
+                total = 0
+            if total > 0:
+                if len(items) >= total:
+                    break
+            elif len(page_items) < self.GRADES_PAGE_SIZE:
+                break
         grades = []
         for it in items:
             grades.append({
@@ -872,7 +906,12 @@ class DektClient:
                     seen.add(key)
                     terms.append({"xnm": key[0], "xqm": key[1],
                                   "xnmmc": key[2] or "", "xqmmc": key[3] or ""})
-            result["terms"] = sorted(terms, key=lambda t: (t["xnmmc"], t["xqm"]))
+            # 学期按「学年 → 学期」真实先后排（直接按字符串排会把 `12` 排在 `3` 前面，
+            # 「第二学期」跑到「第一学期」上面）。
+            result["terms"] = sorted(
+                terms,
+                key=lambda t: (str(t["xnmmc"]), _term_order(str(t["xqm"])))
+            )
         return result
 
     def fetch_kbcx(self, student_id, xnm, xqm, zs):
