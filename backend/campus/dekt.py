@@ -397,43 +397,15 @@ class DektClient:
     HDBMZT_TEXT = {"1": "流程设置中", "2": "报名已截止", "3": "报名未开始",
                    "4": "报名已满", "5": "已报名", "6": "无需报名"}
 
-    def fetch_signed_activities(self, max_pages=5):
-        """已报名的第二课堂活动：POST /hdgl/list.zf all=0（all=1 是全部活动）。"""
-        if not self.session:
-            raise DektError("未登录")
-        out = []
-        for page in range(1, max_pages + 1):
-            resp = _net("学工系统", lambda: self.session.post(
-                self.xg_api + "/hdgl/list.zf",
-                data={"all": "0", "currentPage": page, "showCount": 50},
-                timeout=30, headers=self._xg_headers()))
-            j = self._parse_response(resp)
-            data = j.get("data") if isinstance(j, dict) else None
-            items = (data or {}).get("items") if isinstance(data, dict) else None
-            if not isinstance(j, dict) or j.get("code") != 0 or items is None:
-                self.session = None
-                raise DektError("登录态失效，请重新查询")
-            for it in items:
-                if not isinstance(it, dict) or not it.get("id"):
-                    continue
-                out.append({
-                    "id": str(it.get("id")),
-                    "name": str(it.get("hdmc") or ""),
-                    "dlmc": str(it.get("dlmc") or ""),
-                    "lbmc": str(it.get("lbmc") or ""),
-                    "start": it.get("hdkssj"),
-                    "end": it.get("hdjssj"),
-                    "place": str(it.get("hddd") or ""),
-                    "status_text": self.HDBMZT_TEXT.get(str(it.get("hdbmzt") or ""), ""),
-                    "signed": str(it.get("bm")) == "1",
-                })
-            if len(items) < 50:
-                break
-        return out
+    def fetch_signed_activities(self, max_pages=10):
+        """已报名的第二课堂活动：POST /bizFlow/result/group/list.zf groupCode=xshd
+        （学工菜单「第二课堂 → 活动管理 → 报名结果查询」，返回**本人**的报名记录）。
 
-    def fetch_credit_records(self, max_pages=10):
-        """第二课堂加分明细：POST /bizFlow/result/group/list.zf groupCode=xshd。
-        每条 = 一次活动参与记录（活动 / 大类 / 学分 / 审批状态 / 时间）。"""
+        不要用 hdgl/list.zf（all=0）：那个接口匿名可访问，返回的是公共活动池，
+        与登录身份无关——当「我的报名」用会看到一堆全校活动、也看不到本人新报的
+        （App 直连模式 2026-11 实测：400 条里没有一条本人已报名，本人的 49 条报名
+        全在 bizFlow xshd 里）。这条修正与 App 侧 xg.dart 的 signedActivities 同源，
+        返回字段保持页面契约（id/name/dlmc/lbmc/start/end/place/status_text/signed）。"""
         if not self.session:
             raise DektError("未登录")
         out = []
@@ -445,11 +417,83 @@ class DektClient:
                 data={"groupCode": "xshd", "currentPage": page, "showCount": 100},
                 timeout=30, headers=self._xg_headers()))
             j = self._parse_response(resp)
-            data = j.get("data") if isinstance(j, dict) else None
-            rows = (data or {}).get("rows") if isinstance(data, dict) else None
-            if not isinstance(j, dict) or j.get("code") != 0 or rows is None:
+            if not isinstance(j, dict) or j.get("code") != 0:
+                # 只有「解析不出 JSON / code 非 0」才判会话失效：结构异常不是登录问题，
+                # 清会话会让用户白重登一次（App 侧同样是这个口径）。
                 self.session = None
                 raise DektError("登录态失效，请重新查询")
+            data = j.get("data")
+            rows = (data or {}).get("rows") if isinstance(data, dict) else None
+            if not isinstance(rows, list):
+                raise DektError("我的报名查询失败（返回结构异常）")
+            try:
+                reported = int(str((data or {}).get("totalCount") or "").strip())
+                if reported > 0:
+                    total = reported
+            except (TypeError, ValueError):
+                pass
+            for it in rows:
+                if not isinstance(it, dict):
+                    continue
+                name = str(it.get("hdmc") or "").strip()
+                activity_id = str(it.get("hdid") or "").strip()
+                if not name or not activity_id:
+                    continue
+                # 翻页期间同一报名实例可能跨页重复：按流程实例 ID 去重。
+                instance_id = str(it.get("INSTANCE_ID") or it.get("ID") or "").strip()
+                if instance_id and instance_id in seen:
+                    continue
+                if instance_id:
+                    seen.add(instance_id)
+                # 审批流状态 → 页面报名状态语义：通过 = 已报名（绿色胶囊），其余透传原文。
+                flow = str(it.get("flowstatusmc") or it.get("FLOWSTATUS") or "").strip()
+                out.append({
+                    "id": activity_id,
+                    "name": name,
+                    # bizFlow 行里没有 lbmc 中文类别名，大类是 dldm；lbmc 留空由前端降级。
+                    "dlmc": str(it.get("dldm") or ""),
+                    "lbmc": str(it.get("lbmc") or ""),
+                    "start": it.get("hdkssj"),
+                    "end": it.get("hdjssj"),
+                    "place": str(it.get("hddd") or ""),
+                    "status_text": "已报名" if flow == "通过" else flow,
+                    "signed": True,
+                })
+            if not rows:
+                break
+            if total > 0:
+                if len(out) >= total:
+                    break
+            elif len(rows) < 100:
+                break
+        return out
+
+    def fetch_credit_records(self, max_pages=10):
+        """第二课堂加分明细：POST /bizFlow/result/group/list.zf groupCode=xsrd。
+
+        groupCode 必须是 xsrd（学工「第二课堂 → 学分明细查询」的学分认定结果），
+        每条 = 一次学分认定记录（活动 / 大类 / 认定学分 / 审批状态 / 认定时间）；
+        学分在 rdxs 字段。用 xshd（报名结果查询）拿不到认定学分：那边是报名记录，
+        hdxf 多为空，页面会出现「有活动没分数」——App 直连模式已改成 xsrd
+        （2026-11 实测修复），服务器侧同步。"""
+        if not self.session:
+            raise DektError("未登录")
+        out = []
+        seen = set()
+        total = 0
+        for page in range(1, max_pages + 1):
+            resp = _net("学工系统", lambda: self.session.post(
+                self.xg_api + "/bizFlow/result/group/list.zf",
+                data={"groupCode": "xsrd", "currentPage": page, "showCount": 100},
+                timeout=30, headers=self._xg_headers()))
+            j = self._parse_response(resp)
+            if not isinstance(j, dict) or j.get("code") != 0:
+                self.session = None
+                raise DektError("登录态失效，请重新查询")
+            data = j.get("data")
+            rows = (data or {}).get("rows") if isinstance(data, dict) else None
+            if not isinstance(rows, list):
+                raise DektError("加分明细查询失败（返回结构异常）")
             try:
                 reported = int(str((data or {}).get("totalCount") or "").strip())
                 if reported > 0:
@@ -473,7 +517,9 @@ class DektClient:
                     "name": name,
                     "dldm": str(it.get("dldm") or ""),
                     "lbdm": str(it.get("lbdm") or ""),
-                    "credit": str(it.get("hdxf") or it.get("jcxsxf") or ""),
+                    # 认定学分：xsrd 组在 rdxs（认定学分）/ xss；旧字段链兜底，取到为止。
+                    "credit": str(it.get("rdxs") or it.get("xss") or it.get("hdxf")
+                                  or it.get("jcxsxf") or ""),
                     "status": str(it.get("flowstatusmc") or it.get("FLOWSTATUS") or ""),
                     "start": it.get("hdkssj"),
                     "end": it.get("hdjssj"),
@@ -503,15 +549,33 @@ class DektClient:
     # 用户可在表单里自述的可选字段（抓包里全空），报名时由调用方补充
     SIGNUP_EXTRA_FIELDS = ("grjs", "grgzjl", "hjry", "bmyy", "zyjn")
 
-    def fetch_signup_form(self, hd_id):
-        """GET 动态表单定义，返回 (save_url, {field: 预填值})。
-        附件字段 bmfj 不参与；decisionSignature 前端固定附加空值，保持同款提交体。"""
-        if not self.session:
-            raise DektError("未登录")
-        resp = _net("学工系统", lambda: self.session.get(
+    def _fetch_signup_form_once(self, hd_id):
+        """GET 动态表单定义（单次读）。"""
+        return _net("学工系统", lambda: self.session.get(
             self.xg_api + self.SIGNUP_FORM_URL_PATH,
             params={"dataId": "xsxx|&hdsq|%s" % hd_id},
             timeout=30, headers=self._xg_headers()))
+
+    def fetch_signup_form(self, hd_id):
+        """GET 动态表单定义，返回 (save_url, {field: 预填值})。
+        附件字段 bmfj 不参与；decisionSignature 前端固定附加空值，保持同款提交体。
+
+        GET 是幂等读，可以安全重试：学校前置 WAF 偶发 Connection closed while
+        receiving data（App issue #17 截图里那条），一次失败不代表报名不了。
+        App 直连模式已加同款重试（2026-11），服务器侧同步。"""
+        if not self.session:
+            raise DektError("未登录")
+        resp = None
+        for attempt in range(2):
+            try:
+                resp = self._fetch_signup_form_once(hd_id)
+                break
+            except Exception as e:
+                if attempt == 1:
+                    raise DektError(
+                        "%s 多半是学校学工系统临时断开了连接（与服务器无关）："
+                        "过一会儿再试，或先用浏览器登录学工系统完成报名" % e)
+                time.sleep(0.6)
         j = self._parse_response(resp)
         if not isinstance(j, dict):
             # 落到登录页等 HTML：会话已失效，清掉让下次查询重新登录
@@ -532,6 +596,22 @@ class DektClient:
                     form["hdkssj"], form["hdjssj"] = parts[0].strip(), parts[1].strip()
                 continue
             form[code] = "" if val is None else val
+        # 必填项为空就不提交：学校侧会把整张表单直接丢掉（现象是连接被 RST 或回一句
+        # 表单错误），提交出去还可能留下一条无效申请。先把缺的项列给用户，让他回
+        # 学工系统补资料。（与 App 侧 signupActivity 的预校验同一条口径。）
+        missing = []
+        for f in d.get("fields") or []:
+            code = f.get("fieldCode")
+            if not code or code == "bmfj" or code == "hdkssj|hdjssj":
+                continue
+            required = (f.get("required") is True or f.get("isRequired") is True
+                        or str(f.get("required")) == "1")
+            if required and not str(form.get(code) or "").strip():
+                missing.append(str(f.get("fieldName") or f.get("title") or code))
+        if missing:
+            names = "、".join(missing[:3]) + ("…" if len(missing) > 3 else "")
+            raise DektError("报名表还有 %d 项没填：%s。请先到学工系统补齐个人资料后再报名"
+                            % (len(missing), names))
         if len(form) < 10 or not form.get("hdid"):
             raise DektError("报名表单解析失败（活动可能不存在、不在报名期或已报名）"
                             "(%s)" % resp.status_code)
