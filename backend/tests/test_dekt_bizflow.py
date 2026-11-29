@@ -273,3 +273,59 @@ class FakeJwxtSession:
         if not self.pages:
             raise AssertionError("超出预设的应答数量")
         return FakeResp({"code": 0, **self.pages.pop(0)})
+class GradeDetailParseTest(unittest.TestCase):
+    """成绩详情页 #subtab 解析：分项名不固定、比例可能为空、关掉分项时只剩总评。"""
+
+    def setUp(self):
+        self.client = DektClient("u1", 1080, FakeCfg())
+
+    def _parse(self, rows, tail=""):
+        html = (
+            '<html><body><table id="subtab"><thead><tr><td>成绩分项</td>'
+            '<td>成绩分项比例</td><td>成绩</td></tr></thead><tbody>'
+            + rows + '</tbody></table>' + tail + '</body></html>'
+        )
+        return self.client.parse_grade_detail(html)
+
+    def test_three_columns(self):
+        d = self._parse(
+            '<tr><td>平时</td><td>30%</td><td>100</td></tr>'
+            '<tr><td>期中</td><td>20%</td><td>100</td></tr>'
+            '<tr><td>期末</td><td>50%</td><td>98</td></tr>'
+            '<tr><td>总评</td><td></td><td>99</td></tr>',
+            tail='<span>本课程期末强制打分为 否</span>')
+        self.assertEqual(len(d["items"]), 3, "总评行不算分项")
+        self.assertEqual(d["items"][0],
+                         {"name": "平时", "ratio": 30.0, "score": "100"})
+        self.assertEqual(d["total"], "99")
+        self.assertFalse(d["forcedFinal"])
+
+    def test_names_not_fixed(self):
+        d = self._parse(
+            '<tr><td>过程</td><td>40%</td><td>85</td></tr>'
+            '<tr><td>实验</td><td>20%</td><td>90</td></tr>'
+            '<tr><td>加分</td><td>10%</td><td>5</td></tr>')
+        self.assertEqual([i["name"] for i in d["items"]],
+                         ["过程", "实验", "加分"])
+
+    def test_ratio_optional(self):
+        d = self._parse('<tr><td>考核</td><td></td><td>合格</td></tr>')
+        self.assertIsNone(d["items"][0]["ratio"])
+        self.assertEqual(d["items"][0]["score"], "合格")
+
+    def test_only_total(self):
+        d = self._parse('<tr><td>总评</td><td></td><td>92</td></tr>')
+        self.assertIsNotNone(d, "只剩总评也要能解析出来，别当坏数据")
+        self.assertEqual(d["items"], [])
+        self.assertEqual(d["total"], "92")
+
+    def test_no_subtab(self):
+        self.assertIsNone(self.client.parse_grade_detail(
+            '<html><body>用户登录</body></html>'))
+
+    def test_entities_and_nested_tags(self):
+        d = self._parse(
+            '<tr><td><font>平时</font>&nbsp;</td><td>30%</td>'
+            '<td>&nbsp;95</td></tr>')
+        self.assertEqual(d["items"][0]["name"], "平时")
+        self.assertEqual(d["items"][0]["score"], "95")

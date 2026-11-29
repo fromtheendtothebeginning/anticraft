@@ -344,6 +344,33 @@ def open_grades(request: Request, xnm: str = "", xqm: str = "",
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@router.get("/api/campus-open/grades/detail", tags=["校园开放接口"])
+def open_grade_detail(jxb_id: str = "", xh_id: str = "", xnm: str = "",
+                      xqm: str = "", kcmc: str = "",
+                      current_user: User = Depends(get_current_user_obj),
+                      db: OrmSession = Depends(get_db)):
+    """一门课的成绩分项（平时 / 期中 / 期末各自的比例与得分）。
+
+    列表接口只给总评，分项只在正方的成绩详情页里，所以这里另开一次请求。
+    参数取成绩行上带回来的 jxb_id / xh_id / xnm / xqm / kcmc。
+    分项拿不到时返回空 items（total 仍是总评）：分项只是锦上添花，不该整页报错。
+    """
+    grade = {"jxb_id": jxb_id, "xh_id": xh_id, "xnm": xnm, "xqm": xqm,
+             "kcmc": kcmc}
+    try:
+        return {"ok": True, "data": _tunnel_data(
+            current_user, db, "jwxt",
+            lambda c, cr: c.fetch_grade_detail(grade))}
+    except _Connecting:
+        return _connecting()
+    except _NeedCaptcha as e:
+        return _need_captcha_payload(e)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @router.get("/api/campus-open/jwxt/web", tags=["校园开放接口"])
 def open_jwxt_web(current_user: User = Depends(get_current_user_obj),
                   db: OrmSession = Depends(get_db)):

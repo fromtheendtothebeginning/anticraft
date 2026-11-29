@@ -895,6 +895,11 @@ class DektClient:
                 "xqmmc": it.get("xqmmc"),
                 "xnmmc": it.get("xnmmc"),
                 "sfxwkc": it.get("sfxwkc"),
+                # 成绩详情（平时/期中/期末）要用这四个内部字段：列表页带回来就不用再查一次
+                "jxb_id": it.get("jxb_id"),
+                "xh_id": it.get("xh_id"),
+                "xnm": it.get("xnm"),
+                "xqm": it.get("xqm"),
             })
         result = self._calc_gpa(grades)
         if not xnm and not xqm:
@@ -913,6 +918,84 @@ class DektClient:
                 key=lambda t: (str(t["xnmmc"]), _term_order(str(t["xqm"])))
             )
         return result
+
+    # 成绩详情（平时 / 期中 / 期末的比例与得分）用的分项表解析。
+    _SUBTAB_RE = re.compile(r'<table[^>]*id=["\']?subtab["\']?[^>]*>(.*?)</table>',
+                            re.S | re.I)
+    _TD_RE = re.compile(r"<td[^>]*>(.*?)</td>", re.S | re.I)
+
+    @staticmethod
+    def _html_text(raw):
+        """去标签、解几个常见实体、压空白（详情页单元格里常嵌 <font> 与 &nbsp;）。"""
+        t = re.sub(r"<[^>]+>", " ", raw or "")
+        for a, b in (("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"),
+                     ("&gt;", ">"), ("&quot;", '"')):
+            t = t.replace(a, b)
+        return re.sub(r"[ \t\r\n]+", " ", t).strip()
+
+    def parse_grade_detail(self, html):
+        """解析正方成绩详情页的 #subtab：分项名 / 比例(%) / 得分 + 总评。
+
+        分项名不固定（平时 / 期中 / 期末 / 实验 / 过程 / 加分 / 总评…），按行文本归类，
+        不假设列序；比例列可能为空（总评行、等级制课程）。
+        """
+        m = self._SUBTAB_RE.search(html or "")
+        if not m:
+            return None
+        items, total = [], None
+        for row in re.findall(r"<tr[^>]*>(.*?)</tr>", m.group(1), re.S | re.I):
+            cells = [self._html_text(c) for c in self._TD_RE.findall(row)]
+            if len(cells) < 3 or not cells[0]:
+                continue
+            name, ratio_raw, score = cells[0], cells[1], cells[2]
+            if name == "成绩分项":
+                continue
+            if "总评" in name or "总成绩" in name:
+                if score:
+                    total = score
+                continue
+            r = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*%", ratio_raw)
+            items.append({"name": name,
+                          "ratio": float(r.group(1)) if r else None,
+                          "score": score})
+        forced = re.search(r"期末强制打分(?:为|是)?\s*(是|否)", self._html_text(html))
+        return {"items": items, "total": total,
+                "forcedFinal": (forced.group(1) == "是") if forced else None}
+
+    def fetch_grade_detail(self, grade):
+        """拉一门课的分项成绩（正方成绩详情页 cjcx_cxCjxqGjh.html）。
+
+        gnmkdm 与 layout 不能省：缺了会回 911 + 一段登录态 JSON，拿不到页面。
+        拿不到分项时返回空 items（不是抛错）：分项只是锦上添花，总评还在列表里。
+        """
+        if not self.jwxt_session:
+            raise DektError("未登录教务系统")
+        jxb_id = str(grade.get("jxb_id") or "").strip()
+        xh_id = str(grade.get("xh_id") or "").strip()
+        if not jxb_id or not xh_id:
+            return {"items": [], "total": grade.get("cj")}
+        params = {
+            "gnmkdm": "N305005", "layout": "default",
+            "jxb_id": jxb_id,
+            "xnm": str(grade.get("xnm") or ""),
+            "xqm": str(grade.get("xqm") or ""),
+            "xh_id": xh_id,
+            "kcmc": str(grade.get("kcmc") or ""),
+        }
+        url = self.jxw_base + "/jwglxt/cjcx/cjcx_cxCjxqGjh.html"
+        resp = _net("教务系统", lambda: self.jwxt_session.get(
+            url, params=params, timeout=30,
+            headers={
+                "Referer": self.jxw_base + "/jwglxt/cjcx/cjcx_cxDgXscj.html?gnmkdm=N305005&layout=default",
+            }, allow_redirects=False))
+        if resp.status_code in (302, 901) or "login_slogin" in resp.text:
+            self.jwxt_session = None
+            raise DektError("教务登录已失效，请重新查询")
+        detail = self.parse_grade_detail(resp.text)
+        if detail is None:
+            return {"items": [], "total": grade.get("cj")}
+        detail["total"] = detail.get("total") or grade.get("cj")
+        return detail
 
     def fetch_kbcx(self, student_id, xnm, xqm, zs):
         """查询某周课表（教务系统移动端接口，按周返回该周有课的记录与日期安排）"""
