@@ -273,6 +273,34 @@ class FakeJwxtSession:
         if not self.pages:
             raise AssertionError("超出预设的应答数量")
         return FakeResp({"code": 0, **self.pages.pop(0)})
+class GradeRowFieldsTest(unittest.TestCase):
+    """成绩行必须带 jxb_id / xh_id / xnm / xqm。
+
+    App 点一门课取「分项成绩」是用这四个编号去查的；忘了映射（服务器模式老毛病）
+    客户端就永远只能看总评，而且不报错——这种缺字段最难被发现。
+    """
+
+    def test_rows_carry_detail_ids(self):
+        page = {"totalResult": 1, "items": [
+            {"kcmc": "高等数学", "cj": "92", "xf": "4.0", "jd": "4.2",
+             "xnm": "2026", "xqm": "3", "jxb_id": "JXB1", "xh_id": "XH1"},
+        ]}
+        c = DektClient("u1", 1080, FakeCfg())
+        c.jwxt_session = FakeJwxtSession([page])
+        g = c.fetch_grades("25110001")["grades"][0]
+        self.assertEqual(g["jxb_id"], "JXB1")
+        self.assertEqual(g["xh_id"], "XH1")
+        self.assertEqual(g["xnm"], "2026")
+        self.assertEqual(g["xqm"], "3")
+
+    def test_detail_returns_total_when_ids_missing(self):
+        c = DektClient("u1", 1080, FakeCfg())
+        c.jwxt_session = FakeJwxtSession([])
+        out = c.fetch_grade_detail({"kcmc": "体育", "cj": "合格"})
+        self.assertEqual(out["items"], [], "没编号就别去请求，直接退回总评")
+        self.assertEqual(out["total"], "合格")
+
+
 class GradeDetailParseTest(unittest.TestCase):
     """成绩详情页 #subtab 解析：分项名不固定、比例可能为空、关掉分项时只剩总评。"""
 
