@@ -8,6 +8,7 @@
 # 学校侧约束：同一出口 IP 同时只有一条 VPN 隧道，隧道类接口多账号并发会互踢；
 # 校园码/电费走校付宝公网直连，不占隧道。
 
+import threading
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -15,6 +16,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session as OrmSession
 
+from campus import snapshot as snap
 from campus.dekt import DektError, DektNetworkError
 from campus.ecard import EcardClient
 from database import get_db
@@ -34,6 +36,15 @@ router = APIRouter()
 
 CONNECT_WAIT_SECONDS = 40        # 数据接口内等待 VPN 隧道建立的上限（nginx 60s 代理超时内留余量）
 RETRY_AFTER = 5                  # vpn_connecting（202）时建议客户端的重试间隔（秒）
+
+# 轮询器线程内可借用站长的识图模型：账号只开了 AI 识码、自己没配识图模型时，
+# 由 CAMPUS_POLL_VISION_USER 指定的账号代识别验证码。只对轮询线程生效，不影响
+# 普通 App 请求（live 请求仍用账号自己的模型，避免悄悄花别人的 AI 额度）。
+_POLL_CTX = threading.local()
+
+
+def poll_vision_user(default_user_id):
+    return getattr(_POLL_CTX, "vision_user_id", None) or default_user_id
 
 
 class _Connecting(Exception):
@@ -77,6 +88,10 @@ def _ensure_connected(m, user_id, sid, vpn_pwd):
             m["sessions"].create(user_id, sid, vpn_pwd)
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=502, detail="VPN 会话创建失败：" + str(e))
+        sess = m["sessions"].get(user_id)
+    if sess is not None:
+        # 请求一进来就标记活跃：轮询器别在隧道正建立时把它拆掉
+        sess.last_used_at = time.time()
     deadline = time.time() + CONNECT_WAIT_SECONDS
     while True:
         sess = m["sessions"].get(user_id)
@@ -103,7 +118,7 @@ def _auto_login(client, sess, cred, user_id, db, mode):
     complete = client.complete_login if mode == "xg" else client.complete_jwxt_login
     name = "统一身份认证" if mode == "xg" else "教务系统"
     if cred.auto_captcha:
-        vision = cs._resolve_vision_model(user_id, db)
+        vision = cs._resolve_vision_model(poll_vision_user(user_id), db)
         if vision:
             for _ in range(3):
                 try:
@@ -143,6 +158,7 @@ def _tunnel_client(current_user, db, mode):
     vpn_pwd = cs._decrypt_or_400(cred.vpn_password_enc)
     m = cs._mgrs()
     sess = _ensure_connected(m, current_user.id, cred.student_id, vpn_pwd)
+    sess.last_used_at = time.time()   # 轮询器据此避让：最近有 App 请求的账号本轮不踢
     client = m["dekt"].get(current_user.id, sess)
     return _auto_login(client, sess, cred, current_user.id, db, mode), cred
 
@@ -512,8 +528,8 @@ def open_activity_signup(aid: str, req: OpenActivitySignupRequest,
     extras = {"grjs": req.grjs, "grgzjl": req.grgzjl, "hjry": req.hjry,
               "bmyy": req.bmyy, "zyjn": req.zyjn}
     try:
-        return {"ok": True, "data": _tunnel_data(
-            current_user, db, "xg", lambda c, cr: c.signup_activity(aid, extras))}
+        data = _tunnel_data(
+            current_user, db, "xg", lambda c, cr: c.signup_activity(aid, extras))
     except _Connecting:
         return _connecting()
     except _NeedCaptcha as e:
@@ -522,6 +538,9 @@ def open_activity_signup(aid: str, req: OpenActivitySignupRequest,
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+    # 报名成功后活动列表 / 我的报名立刻过期；App 下次读缓存会回退到实时接口
+    snap.invalidate_safe(db, current_user.id, ("activities", "signed"))
+    return {"ok": True, "data": data}
 
 
 class OpenActivitySignRequest(BaseModel):
@@ -538,9 +557,9 @@ def open_activity_sign(req: OpenActivitySignRequest,
     返回 msg 为学校判定原文。写操作：服务端只提交一次、绝不重试，客户端同样必须
     禁止自动重试"""
     try:
-        return {"ok": True, "data": _tunnel_data(
+        data = _tunnel_data(
             current_user, db, "xg",
-            lambda c, cr: c.sign_in_or_sign_out(req.hdId, req.hdActId))}
+            lambda c, cr: c.sign_in_or_sign_out(req.hdId, req.hdActId))
     except _Connecting:
         return _connecting()
     except _NeedCaptcha as e:
@@ -549,6 +568,8 @@ def open_activity_sign(req: OpenActivitySignRequest,
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+    snap.invalidate_safe(db, current_user.id, ("activities", "signed"))
+    return {"ok": True, "data": data}
 
 
 class OpenActivityTrainSignRequest(BaseModel):
@@ -564,9 +585,9 @@ def open_activity_train_sign(req: OpenActivityTrainSignRequest,
     """第二课堂报名（培训）二维码的扫码签到（学工 shsj/qd.zf）：返回 msg 为学校
     判定原文。写操作：服务端只提交一次、绝不重试，客户端同样必须禁止自动重试"""
     try:
-        return {"ok": True, "data": _tunnel_data(
+        data = _tunnel_data(
             current_user, db, "xg",
-            lambda c, cr: c.training_sign_in(req.hdId, req.pxId))}
+            lambda c, cr: c.training_sign_in(req.hdId, req.pxId))
     except _Connecting:
         return _connecting()
     except _NeedCaptcha as e:
@@ -575,6 +596,8 @@ def open_activity_train_sign(req: OpenActivityTrainSignRequest,
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+    snap.invalidate_safe(db, current_user.id, ("activities", "signed"))
+    return {"ok": True, "data": data}
 
 
 class OpenWeekRequest(BaseModel):
@@ -645,9 +668,12 @@ def open_ecard(current_user: User = Depends(get_current_user_obj), db: OrmSessio
 
 @router.post("/api/campus-open/electricity/query", tags=["校园开放接口"])
 def open_electricity_query(current_user: User = Depends(get_current_user_obj),
-                           db: OrmSession = Depends(get_db)):
-    """宿舍电费余额（校付宝直连；网络类失败且本人 VPN 已连接时借道本人隧道重试一次），
-    结果写入站内电费历史（与网站折线图同口径）"""
+                           db: OrmSession = Depends(get_db),
+                           record: bool = True):
+    """宿舍电费余额（校付宝直连；网络类失败且本人 VPN 已连接时借道本人隧道重试一次）。
+
+    record=True 时结果写入站内电费历史（与网站折线图同口径）；轮询器传 False，
+    避免每小时多一条几乎一样的余额记录把折线图挤爆。"""
     from campus.electricity import ElectricityClient
 
     cred, dorm, real_name, pay_pwd = _cred_and_secrets(current_user, db)
@@ -662,8 +688,9 @@ def open_electricity_query(current_user: User = Depends(get_current_user_obj),
                 cred.student_id, real_name, pay_pwd, dorm)
         except Exception as e2:
             raise HTTPException(status_code=400, detail=f"电费查询失败：{e2}")
-    _save_record(db, current_user.id, dorm, result.get("balance"),
-                 result.get("remain"), result.get("raw"))
+    if record:
+        _save_record(db, current_user.id, dorm, result.get("balance"),
+                     result.get("remain"), result.get("raw"))
     return {"ok": True, "data": {"balance": result.get("balance"),
                                  "card_balance": result.get("card_balance"),
                                  "remain": result.get("remain"), "dorm": dorm}}
@@ -707,6 +734,8 @@ def open_electricity_recharge(req: OpenRechargeRequest,
     _save_record(db, current_user.id, dorm, new_balance, new_remain,
                  {"recharge": result.get("raw"), "query_after": query_raw},
                  recharge_amount=result.get("amount"))
+    # 余额已经变了，别让 App 再读充值前的快照
+    snap.invalidate_safe(db, current_user.id, ("electricity",))
     return {"ok": True, "message": result.get("message") or "充值成功",
             "data": {"balance": new_balance, "card_balance": result.get("balance"),
                      "amount": result.get("amount")}}

@@ -29,6 +29,7 @@ class Session:
         self.status = "creating"
         self.error = None
         self.created_at = time.time()
+        self.last_used_at = 0.0       # 最近一次 App 实时请求/轮询使用时间（踢隧道前避让）
         self._tun_miss = 0
         self._reconnect_count = 0
         self._reconnect_ts = []

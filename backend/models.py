@@ -400,3 +400,24 @@ class UserTimetable(Base):
 
     def __repr__(self):
         return f"<UserTimetable(user_id={self.user_id})>"
+
+
+# ============================================================
+# 校园数据快照 —— 服务端每小时轮询一次，App 直接读最新缓存
+# ============================================================
+
+
+class CampusSnapshot(Base):
+    """每用户一份校园数据快照：items[kind] = {payload, fetched_at}。
+
+    轮询只覆盖「可无人值守登录」的账号（开了 AI 识码且配了识图模型）；
+    查不到的类型保留上一次成功值。校园码是 55 秒过期的动态二维码，不进快照。
+    """
+    __tablename__ = "campus_snapshots"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, comment="所属用户 ID")
+    items = Column(JSON, nullable=False, default=dict, comment="各数据类型的最后一次成功结果")
+    fetched_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="本轮轮询完成时间")
+
+    def __repr__(self):
+        return f"<CampusSnapshot(user_id={self.user_id}, kinds={len(self.items or {})})>"

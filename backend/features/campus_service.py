@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session as OrmSession
 
 import aisettings
+from campus import snapshot as snap
 from database import get_db
 from deps import _log, _mask_sid, ai_vision_text, get_current_user_obj
 from models import AiKey, AiSetting, CampusCred, User
@@ -116,6 +117,16 @@ def campus_cred_save(req: CredSaveRequest, current_user: User = Depends(get_curr
     c.auto_captcha = bool(req.auto_captcha)
     c.dorm = (req.dorm or "").strip()[:100]
     db.commit()
+    # 学号/密码/寝室/识码配置变了，旧快照不再可信（换号后更不能拿别人的缓存）
+    snap.invalidate_safe(db, current_user.id)
+    # 换号后旧 Cookie 也不能再复用（轮询会保留 DektClient 的登录态）
+    try:
+        m = _get_managers()
+        if "error" not in m:
+            m["sessions"].disconnect(current_user.id)
+            m["dekt"].drop(current_user.id)
+    except Exception:
+        pass
     return {"ok": True}
 
 
@@ -213,6 +224,7 @@ def _connected_client(current_user, db):
         sess = m["sessions"].get(current_user.id)
     if not sess or sess.status != "connected":
         raise _VpnConnecting()
+    sess.last_used_at = time.time()   # 轮询器据此避让最近有站内请求的账号
     # 教务/学工登录用会话内密码（连接时已解密持有）
     return sess, m["dekt"].get(current_user.id, sess), c
 
