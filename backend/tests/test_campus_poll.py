@@ -207,5 +207,12 @@ class PollUserTest(unittest.TestCase):
         self.assertIn("验证码", errors.get("score", ""))
 
 
+class SharedReleaseTest(unittest.TestCase):
+    def test_release_is_noop_in_shared_mode(self):
+        with patch.object(poll, "SHARED", True),                 patch.object(poll.cs, "_get_managers") as managers:
+            poll._release(1)
+        managers.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

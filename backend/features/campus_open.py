@@ -76,12 +76,22 @@ def _connecting():
 # 会话与自动登录（anticraft 用户维度，key=user_id 与站内一致，天然复用同一条隧道）
 # ============================================================
 
-def _ensure_connected(m, user_id, sid, vpn_pwd):
+def _ensure_connected(m, user_id, sid, vpn_pwd, db=None):
     """确保该用户 VPN 隧道已建立（站内同款会话），等待至多 CONNECT_WAIT_SECONDS。
 
     连接是异步的（数十秒）：等待窗口内未就绪抛 _Connecting（→202）；
     登录失败（密码错误等）按错误内容转 401/502。
+    共享隧道模式下返回 SessionView（当前用户凭据 + 共享隧道端口）。
     """
+    tunnel = m.get("tunnel")
+    if tunnel is not None:
+        sess = tunnel.ensure(db, wait_seconds=CONNECT_WAIT_SECONDS)
+        if sess is None:
+            err = tunnel.last_error or "共享隧道正在建立"
+            if "没有可用账号" in err or "凭据" in err:
+                raise HTTPException(status_code=502, detail=err)
+            raise _Connecting()
+        return tunnel.view(user_id, sid, vpn_pwd)
     sess = m["sessions"].get(user_id)
     if not sess or sess.status == "failed":
         try:
@@ -157,7 +167,7 @@ def _tunnel_client(current_user, db, mode):
     cred = cs._load_cred(current_user, db)
     vpn_pwd = cs._decrypt_or_400(cred.vpn_password_enc)
     m = cs._mgrs()
-    sess = _ensure_connected(m, current_user.id, cred.student_id, vpn_pwd)
+    sess = _ensure_connected(m, current_user.id, cred.student_id, vpn_pwd, db)
     sess.last_used_at = time.time()   # 轮询器据此避让：最近有 App 请求的账号本轮不踢
     client = m["dekt"].get(current_user.id, sess)
     return _auto_login(client, sess, cred, current_user.id, db, mode), cred
@@ -184,6 +194,19 @@ def _drop_login(client, mode):
 
 
 def _tunnel_data(current_user, db, mode, run):
+    """共享隧道下给隧道 HTTP 工作加并发闸门；关闭共享时保持旧行为。"""
+    m = cs._mgrs()
+    tunnel = m.get("tunnel")
+    if tunnel is not None and not tunnel.acquire_gate(30):
+        raise _Connecting()
+    try:
+        return _tunnel_data_locked(current_user, db, mode, run)
+    finally:
+        if tunnel is not None:
+            tunnel.release_gate()
+
+
+def _tunnel_data_locked(current_user, db, mode, run):
     """跑一次隧道类查询，顺带做两种自愈。
 
     * 登录态失效（未登录 / 已失效 / 会话过期）→ 清掉登录会话，重登一次再跑；
@@ -197,8 +220,8 @@ def _tunnel_data(current_user, db, mode, run):
         return run(client, cred)
     except DektNetworkError as e:
         name = "教务系统" if mode == "jwxt" else "学工系统"
-        if cs._mgrs()["sessions"].mark_broken(
-                current_user.id, f"{name}连不上，正在重建校园网隧道…"):
+        if cs._mark_broken(cs._mgrs(), current_user.id,
+                           f"{name}连不上，正在重建校园网隧道…"):
             _log("campus-open 隧道疑似失效，已触发重连")
         raise HTTPException(status_code=502, detail=str(e))
     except DektError as e:
@@ -219,7 +242,7 @@ def _manual_client(current_user, db, mode):
         raise HTTPException(status_code=503, detail="校园基础设施不可用：" + m["error"])
     cred = cs._load_cred(current_user, db)
     vpn_pwd = cs._decrypt_or_400(cred.vpn_password_enc)
-    sess = _ensure_connected(m, current_user.id, cred.student_id, vpn_pwd)
+    sess = _ensure_connected(m, current_user.id, cred.student_id, vpn_pwd, db)
     return m["dekt"].get(current_user.id, sess), sess
 
 
@@ -280,7 +303,11 @@ def open_status(current_user: User = Depends(get_current_user_obj), db: OrmSessi
         session = {"connected": False, "status": "unavailable", "error": m["error"]}
         client = None
     else:
-        sess = m["sessions"].get(current_user.id)
+        tunnel = m.get("tunnel")
+        if tunnel is not None:
+            sess = tunnel.view_for_user(current_user.id, db)
+        else:
+            sess = m["sessions"].get(current_user.id)
         session = cs._session_payload(sess, m["docker"])
         client = m["dekt"].clients.get(current_user.id)
     return {"ok": True, "configured": configured,
@@ -295,11 +322,15 @@ def open_status(current_user: User = Depends(get_current_user_obj), db: OrmSessi
 
 @router.post("/api/campus-open/disconnect", tags=["校园开放接口"])
 def open_disconnect(current_user: User = Depends(get_current_user_obj)):
-    """断开当前账号的 VPN 会话（释放隧道；下次数据调用会自动重连）"""
+    """旧模式释放当前账号的隧道；共享模式只清本人登录态，不拆全体共用的隧道。"""
     m = cs._get_managers()
     if "error" not in m:
-        m["sessions"].disconnect(current_user.id)
-        m["dekt"].drop(current_user.id)
+        if m.get("tunnel") is not None:
+            # 共享隧道是全体用户的出口，单用户断开只清自己的登录态。
+            m["dekt"].drop(current_user.id)
+        else:
+            m["sessions"].disconnect(current_user.id)
+            m["dekt"].drop(current_user.id)
     return {"ok": True}
 
 

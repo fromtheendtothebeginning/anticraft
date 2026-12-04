@@ -6,6 +6,8 @@
 # 路由不用 /api/campus/query/activities：campus_service 的通配路由 POST /api/campus/query/{kind}
 # 按字母序先注册会把它拦走。
 
+import time
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session as OrmSession
@@ -45,6 +47,14 @@ def _borrow_client(m):
     ——活动是公开数据，谁的会话取回来都一样；绝不借用个人会话查个人数据。
     """
     sessions, dekt = m["sessions"], m["dekt"]
+    tunnel = m.get("tunnel")
+    if tunnel is not None:
+        if not tunnel.healthy():
+            return None
+        for client in list(dekt.clients.values()):
+            if client.session is not None:
+                return client
+        return None
     for uid in list(dekt.clients):
         sess = sessions.get(uid)
         if sess is None or sess.status != "connected":
@@ -67,8 +77,10 @@ def campus_activities(current_user: User = Depends(get_current_user_obj),
 
     m = cs._mgrs()
 
-    # 1) 自己已连接的会话优先
-    sess = m["sessions"].get(current_user.id)
+    # 1) 自己已连接的会话优先（共享模式下是 SessionView：自己的凭据 + 共享隧道）
+    sess = cs._session_for(current_user, db)
+    if sess:
+        sess.last_used_at = time.time()
     if sess and sess.status == "connected":
         client = m["dekt"].get(current_user.id, sess)
         r = _query_captcha_flow(m, sess, client, current_user, db)
@@ -116,7 +128,9 @@ def campus_activity_detail(aid: str, current_user: User = Depends(get_current_us
 
     m = cs._mgrs()
 
-    sess = m["sessions"].get(current_user.id)
+    sess = cs._session_for(current_user, db)
+    if sess:
+        sess.last_used_at = time.time()
     if sess and sess.status == "connected":
         client = m["dekt"].get(current_user.id, sess)
         if client.session is None:
@@ -189,7 +203,9 @@ def campus_activity_signup(aid: str, req: ActivitySignupRequest,
         except DektError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
-    sess = m["sessions"].get(current_user.id)
+    sess = cs._session_for(current_user, db)
+    if sess:
+        sess.last_used_at = time.time()
     if sess and sess.status == "connected":
         client = m["dekt"].get(current_user.id, sess)
         r = _query_captcha_flow(m, sess, client, current_user, db)

@@ -51,12 +51,15 @@ class SessionManager:
     RECONNECT_COOLDOWN = 60     # 两次重连最小间隔（秒）
     RECONNECT_MAX_BACKOFF = 600 # 连续重连的退避上限（秒）
 
-    def __init__(self, cfg, docker):
+    def __init__(self, cfg, docker, watchdog=True):
         self.cfg = cfg
         self.docker = docker
         self.sessions = {}
         self._lock = threading.Lock()
-        threading.Thread(target=self._watchdog, daemon=True).start()
+        # 共享隧道由 SharedTunnel 自己的 supervisor 负责换号重连，不能再跑一个 watchdog
+        # 去用旧账号重连（两个 owner 会互抢同一条隧道）。
+        if watchdog:
+            threading.Thread(target=self._watchdog, daemon=True).start()
 
     def create(self, user_id, student_id, password, ports=None):
         student_id = (student_id or "").strip()

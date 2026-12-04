@@ -6,6 +6,7 @@
 # 电费相关（openservice/SM4）本次不移植。
 
 import base64
+import copy
 import threading
 import time
 
@@ -47,8 +48,24 @@ def _get_managers():
                 docker.cleanup_orphans()
                 sessions = SessionManager(cfg, docker)
                 dekt = DektManager(cfg)
+                tunnel = None
+                if getattr(cfg, "shared_tunnel", False):
+                    from campus.tunnel import AccountSelector, SharedTunnel
+                    tunnel_cfg = copy.copy(cfg)
+                    tunnel_cfg.max_lifetime_hours = float("inf")
+                    tunnel_cfg.max_sessions = 1
+                    tunnel_sessions = SessionManager(tunnel_cfg, docker, watchdog=False)
+                    tunnel = SharedTunnel(cfg, docker, tunnel_sessions,
+                                          AccountSelector(cfg, log=_log), log=_log)
+                    # 隧道换号重建后，旧 keep-alive 连接要关掉，Cookie 保留。
+                    tunnel.on_reconnect = dekt.close_all_sockets
+                    _log("[campus-tunnel] 共享模式启用：端口 socks=%s http=%s，代理绑定=%s" % (
+                        cfg.tunnel_socks_port, cfg.tunnel_http_port, cfg.proxy_bind))
+                    if cfg.proxy_bind not in ("127.0.0.1", "localhost", "::1"):
+                        _log("[campus-tunnel] 警告：共享代理绑定在 %s，端口无认证；"
+                             "公网可直接访问校园网，确认这是预期配置" % cfg.proxy_bind)
                 _singletons = {"cfg": cfg, "docker": docker, "sessions": sessions,
-                               "dekt": dekt}
+                               "dekt": dekt, "tunnel": tunnel}
             except Exception as e:
                 _init_failed_at = time.monotonic()
                 _log(f"campus docker init failed: {str(e)[:200]}")
@@ -123,8 +140,12 @@ def campus_cred_save(req: CredSaveRequest, current_user: User = Depends(get_curr
     try:
         m = _get_managers()
         if "error" not in m:
-            m["sessions"].disconnect(current_user.id)
-            m["dekt"].drop(current_user.id)
+            if m.get("tunnel") is not None:
+                # 换凭据只影响本人登录态；共享隧道继续给其他用户用。
+                m["dekt"].drop(current_user.id)
+            else:
+                m["sessions"].disconnect(current_user.id)
+                m["dekt"].drop(current_user.id)
     except Exception:
         pass
     return {"ok": True}
@@ -149,8 +170,11 @@ def _decrypt_or_400(blob):
 # ============================================================
 
 def _session_payload(sess, docker=None) -> dict:
+    m = _get_managers()
+    cfg = m.get("cfg")
+    shared = bool(m.get("tunnel"))
     if sess is None:
-        return {"connected": False, "status": "none"}
+        return {"connected": False, "status": "none", "shared": shared}
     status = sess.status
     # 「已连接」必须隧道真的可用：被同账号的另一条会话踢掉后容器和 tun0 都还在，
     # 但路由被清零（tun_routes == 0），此时报 connected 会让前端显示已连接、
@@ -158,9 +182,12 @@ def _session_payload(sess, docker=None) -> dict:
     if status == "connected" and docker is not None and docker.tun_routes(sess) == 0:
         status = "connecting"
     # 展示给用户填代理的地址（服务器=域名/公网 IP）；后端自己连隧道仍走 sess.proxy_host（回环）。
-    # 服务器上这两个不是一个地址：报 127.0.0.1 的话用户在自己电脑上永远连不上这条隧道。
-    cfg = _get_managers().get("cfg")
-    host = getattr(cfg, "display_host", None) or getattr(sess, "proxy_host", "127.0.0.1")
+    # 绑定回环时返回空 host，App 会禁用 WebView 代理；绑 0.0.0.0（默认）时保持旧行为。
+    bind = getattr(cfg, "proxy_bind", "0.0.0.0") or "0.0.0.0"
+    if bind in ("127.0.0.1", "localhost", "::1"):
+        host = ""
+    else:
+        host = getattr(cfg, "display_host", None) or getattr(sess, "proxy_host", "127.0.0.1")
     return {
         "connected": status == "connected",
         "status": status,
@@ -169,6 +196,7 @@ def _session_payload(sess, docker=None) -> dict:
         "socks_port": sess.socks_port,
         "http_port": sess.http_port,
         "host": host,
+        "shared": shared,
     }
 
 
@@ -177,6 +205,12 @@ def campus_connect(current_user: User = Depends(get_current_user_obj), db: OrmSe
     m = _mgrs()
     c = _load_cred(current_user, db)
     vpn_pwd = _decrypt_or_400(c.vpn_password_enc)
+    tunnel = m.get("tunnel")
+    if tunnel is not None:
+        tunnel.ensure(db, wait_seconds=0.5)
+        view = tunnel.view(current_user.id, c.student_id, vpn_pwd)
+        view.last_used_at = time.time()
+        return _session_payload(view, m["docker"])
     try:
         m["sessions"].create(current_user.id, c.student_id, vpn_pwd)
     except (ValueError, RuntimeError) as e:
@@ -185,16 +219,29 @@ def campus_connect(current_user: User = Depends(get_current_user_obj), db: OrmSe
 
 
 @router.get("/api/campus/status", tags=["校园服务"])
-def campus_status(current_user: User = Depends(get_current_user_obj)):
+def campus_status(current_user: User = Depends(get_current_user_obj),
+                  db: OrmSession = Depends(get_db)):
     m = _mgrs()
+    tunnel = m.get("tunnel")
+    if tunnel is not None:
+        # 状态轮询顺便轻推一下：首次连接/换号后不用等 supervisor 下一轮。
+        tunnel.ensure(db, wait_seconds=0)
+        view = tunnel.view_for_user(current_user.id, db)
+        if view is None:
+            return {"connected": False, "status": "none", "shared": True}
+        return _session_payload(view, m["docker"])
     return _session_payload(m["sessions"].get(current_user.id), m["docker"])
 
 
 @router.post("/api/campus/disconnect", tags=["校园服务"])
 def campus_disconnect(current_user: User = Depends(get_current_user_obj)):
     m = _mgrs()
-    m["sessions"].disconnect(current_user.id)
-    m["dekt"].drop(current_user.id)
+    if m.get("tunnel") is not None:
+        # 共享隧道是全体用户的出口，单个用户断开只清自己的登录态，绝不拆隧道。
+        m["dekt"].drop(current_user.id)
+    else:
+        m["sessions"].disconnect(current_user.id)
+        m["dekt"].drop(current_user.id)
     return {"ok": True}
 
 
@@ -206,14 +253,26 @@ class _VpnConnecting(Exception):
     """VPN 未连接、已自动触发连接；接口层转成 {"vpn_connecting": True} 让前端轮询后重试"""
     pass
 
+TUNNEL_WAIT_SECONDS = 40  # 与 campus_open.CONNECT_WAIT_SECONDS 一致，nginx 60s 内留余量
+
+
 def _connected_client(current_user, db):
     """返回 (session, dekt_client, cred)；未连接时用已存凭据自动发起连接。
 
     VPN 连接需数十秒，无法在本次请求内等完：自动连接已触发（或进行中）时抛
     _VpnConnecting，由各接口转成 {"vpn_connecting": True} 让前端轮询状态后重试。
+    共享隧道模式下 session 是 SessionView：持有当前用户的校园凭据 + 共享隧道端口。
     """
     m = _mgrs()
     c = _load_cred(current_user, db)
+    tunnel = m.get("tunnel")
+    if tunnel is not None:
+        sess = tunnel.ensure(db, wait_seconds=TUNNEL_WAIT_SECONDS)
+        if sess is None:
+            raise _VpnConnecting()
+        view = tunnel.view(current_user.id, c.student_id, _decrypt_or_400(c.vpn_password_enc))
+        view.last_used_at = time.time()   # 轮询器据此避让最近有站内请求的账号
+        return view, m["dekt"].get(current_user.id, view), c
     sess = m["sessions"].get(current_user.id)
     if not sess or sess.status == "failed":
         vpn_pwd = _decrypt_or_400(c.vpn_password_enc)
@@ -227,6 +286,25 @@ def _connected_client(current_user, db):
     sess.last_used_at = time.time()   # 轮询器据此避让最近有站内请求的账号
     # 教务/学工登录用会话内密码（连接时已解密持有）
     return sess, m["dekt"].get(current_user.id, sess), c
+
+
+def _session_for(current_user, db):
+    """当前用户的会话/视图；共享模式下即使隧道未连上也返回视图（status 会体现）。"""
+    m = _get_managers()
+    if "error" in m:
+        return None
+    tunnel = m.get("tunnel")
+    if tunnel is not None:
+        return tunnel.view_for_user(current_user.id, db)
+    return m["sessions"].get(current_user.id)
+
+
+def _mark_broken(m, user_id, reason):
+    """隧道看着在、实际连不上时通知会话层；共享模式冷却当前账号并换号。"""
+    tunnel = m.get("tunnel")
+    if tunnel is not None:
+        return tunnel.mark_broken(reason)
+    return m["sessions"].mark_broken(user_id, reason)
 
 
 # ============================================================

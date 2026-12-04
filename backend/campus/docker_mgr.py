@@ -41,9 +41,10 @@ class DockerManager:
     def create_container(self, sess):
         # bridge 模式 + 端口映射，EasyConnect 需要独立网络命名空间建 tun
         cli_opts = "-d %s -u %s -p %s" % (self.cfg.vpn_addr, sess.student_id, sess.password)
+        bind = getattr(self.cfg, "proxy_bind", "0.0.0.0") or "0.0.0.0"
         ports = {
-            "1080/tcp": ("0.0.0.0", str(sess.socks_port)),
-            "8888/tcp": ("0.0.0.0", str(sess.http_port)),
+            "1080/tcp": (bind, str(sess.socks_port)),
+            "8888/tcp": (bind, str(sess.http_port)),
         }
         env = {
             "EC_VER": self.cfg.ec_ver,

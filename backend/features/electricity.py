@@ -74,6 +74,10 @@ def _own_connected_session(user_id):
         m = _get_managers()
         if "error" in m:
             return None
+        tunnel = m.get("tunnel")
+        if tunnel is not None:
+            sess = tunnel.current_session()
+            return sess if sess and tunnel.healthy() else None
         sess = m["sessions"].get(user_id)
         return sess if sess and sess.status == "connected" else None
     except Exception:

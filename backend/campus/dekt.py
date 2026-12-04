@@ -1261,3 +1261,15 @@ class DektManager:
     def drop(self, user_id):
         with self.lock:
             self.clients.pop(user_id, None)
+
+    def close_all_sockets(self):
+        """共享隧道重建后调用：关掉旧 keep-alive 连接池，保留各客户端的 Cookie/登录态。"""
+        with self.lock:
+            clients = list(self.clients.values())
+        for c in clients:
+            for s in (c.session, c.jwxt_session):
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass

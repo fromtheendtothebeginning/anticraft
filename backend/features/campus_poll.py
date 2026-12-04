@@ -45,8 +45,10 @@ POLL_MINUTE = _env_int("CAMPUS_POLL_MINUTE", 5, 0, 59)
 STARTUP_DELAY = 60                         # 服务启动后先让 DB / Docker 就绪
 ACTIVE_GRACE = _env_int("CAMPUS_POLL_ACTIVE_GRACE", 600, 0, 86400)
 ENABLED = os.getenv("CAMPUS_POLL", "0") == "1"
-# 心跳和轮询都要独占同一条学校 VPN：宁可轮询不启动，也别让两者互相踢
-if ENABLED and os.getenv("CAMPUS_HEARTBEAT") == "1":
+SHARED = os.getenv("CAMPUS_SHARED_TUNNEL", "0") == "1"
+# 旧模式（按用户轮换）下心跳和轮询都要独占同一条学校 VPN：宁可轮询不启动，也别让两者互相踢。
+# 共享隧道模式由 campus-tunnel supervisor 统一保活，不再有独立的 end 心跳。
+if ENABLED and not SHARED and os.getenv("CAMPUS_HEARTBEAT") == "1":
     _log("[campus-poll] CAMPUS_HEARTBEAT=1 与轮询冲突，轮询不启动；请把服务器 .env 的 CAMPUS_HEARTBEAT 设为 0")
     ENABLED = False
 
@@ -257,6 +259,9 @@ def _recently_active(user_id):
         m = cs._get_managers()
         if "error" in m:
             return False
+        tunnel = m.get("tunnel")
+        if tunnel is not None:
+            return time.time() - tunnel.last_used(user_id) < ACTIVE_GRACE
         sess = m["sessions"].get(user_id)
         return bool(sess and time.time() - getattr(sess, "last_used_at", 0) < ACTIVE_GRACE)
     except Exception:
@@ -266,9 +271,12 @@ def _recently_active(user_id):
 def _release(user_id):
     """查完立刻拆 VPN 容器：学校侧同一出口 IP 只允许一条隧道。
 
+    共享隧道模式不拆：所有用户共用一条常驻隧道，拆了就等于把所有人的出口断掉。
     故意不 drop DektClient：Cookie / 登录态留着，下一轮没开 AI 识码的账号
     也可能直接复用，不用再让用户手填验证码。
     """
+    if SHARED:
+        return
     try:
         m = cs._get_managers()
         if "error" in m:
@@ -301,6 +309,18 @@ def _run_round(now: datetime = None):
         db.expire_on_commit = False   # 轮询中多个接口会各自 commit，别让 cred 对象过期后重查
         vision_uid = _poll_vision_id(db)
         co._POLL_CTX.vision_user_id = vision_uid
+        if SHARED:
+            m = cs._get_managers()
+            if "error" in m:
+                _log("[campus-poll] 共享隧道不可用：%s" % str(m["error"])[:160])
+                return
+            tunnel = m.get("tunnel")
+            if tunnel is None:
+                _log("[campus-poll] SHARED 模式未初始化 tunnel，本轮跳过")
+                return
+            if tunnel.ensure(db, wait_seconds=tunnel.cfg.tunnel_connect_timeout) is None:
+                _log("[campus-poll] 共享隧道未就绪，本轮跳过：%s" % (tunnel.last_error or "unknown"))
+                return
         creds = (db.query(CampusCred)
                  .join(User, CampusCred.user_id == User.id)
                  .filter(User.is_active.is_(True))
