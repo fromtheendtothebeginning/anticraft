@@ -1,6 +1,7 @@
 # tests/test_shared_tunnel.py — 共享隧道：账号选择、SessionView 凭据隔离、换号冷却（全部 mock）
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from sqlalchemy import create_engine
@@ -8,7 +9,7 @@ from sqlalchemy.orm import sessionmaker
 
 from database import Base
 from models import CampusCred, User
-from campus.tunnel import AccountSelector, SharedTunnel, TUNNEL_KEY
+from campus.tunnel import AccountSelector, SharedTunnel, TUNNEL_KEY, in_auto_window
 
 
 class _Db:
@@ -138,7 +139,8 @@ class SharedTunnelTest(unittest.TestCase):
         tunnel = SharedTunnel(cfg, docker, sessions, selector)
         db = _Db().session()
         try:
-            sess = tunnel.ensure(db, wait_seconds=0)
+            with patch("campus.tunnel.in_auto_window", return_value=True):
+                sess = tunnel.ensure(db, wait_seconds=0)
             self.assertIsNotNone(sess)
             self.assertEqual(sessions.created[0][0], TUNNEL_KEY)
             view = tunnel.view(2, "student-2", "pwd-2")
@@ -159,15 +161,77 @@ class SharedTunnelTest(unittest.TestCase):
         tunnel = SharedTunnel(cfg, docker, sessions, selector)
         db = _Db().session()
         try:
-            tunnel.ensure(db, wait_seconds=0)
+            with patch("campus.tunnel.in_auto_window", return_value=True):
+                tunnel.ensure(db, wait_seconds=0)
             self.assertEqual(selector.calls[-1], set())
             self.assertTrue(tunnel.mark_broken("被踢"))
             self.assertIsNone(sessions.get(TUNNEL_KEY))
-            tunnel.ensure(db, wait_seconds=0)
+            with patch("campus.tunnel.in_auto_window", return_value=True):
+                tunnel.ensure(db, wait_seconds=0)
             self.assertEqual(selector.calls[-1], {1}, "刚被踢的账号应进入冷却，换下一位")
             self.assertEqual(tunnel.account.user_id, 2)
         finally:
             db.close()
+
+    def test_auto_window_boundaries_are_beijing_time(self):
+        tz = timezone(timedelta(hours=8))
+        def ts(h, m=0):
+            return datetime(2026, 12, 15, h, m, tzinfo=tz).timestamp()
+        self.assertFalse(in_auto_window(ts(5, 59)))
+        self.assertTrue(in_auto_window(ts(6, 0)))
+        self.assertTrue(in_auto_window(ts(22, 59)))
+        self.assertFalse(in_auto_window(ts(23, 0)))
+
+    def test_outside_window_blocks_auto_but_manual_connects(self):
+        cfg = _Cfg()
+        sessions = _FakeSessions()
+        tunnel = SharedTunnel(cfg, _FakeDocker(), sessions, _Selector([self._account(1)]))
+        db = _Db().session()
+        try:
+            with patch("campus.tunnel.in_auto_window", return_value=False):
+                self.assertIsNone(tunnel.ensure(db, wait_seconds=0))
+            self.assertEqual(sessions.created, [], "非自动时段不应自动建隧道")
+            self.assertIn("23:00", tunnel.last_error)
+            with patch("campus.tunnel.in_auto_window", return_value=False):
+                sess = tunnel.ensure(db, wait_seconds=0, manual=True)
+            self.assertIsNotNone(sess)
+            self.assertEqual(len(sessions.created), 1)
+            # 手动连上后在非自动时段仍然可用
+            with patch("campus.tunnel.in_auto_window", return_value=False):
+                self.assertIs(tunnel.ensure(db, wait_seconds=0), sess)
+        finally:
+            db.close()
+
+    def test_manual_clears_bad_and_cooldown(self):
+        cfg = _Cfg()
+        sessions = _FakeSessions()
+        tunnel = SharedTunnel(cfg, _FakeDocker(), sessions, _Selector([self._account(1)]))
+        tunnel._bad[1] = time.time() + 3600
+        tunnel._cooldown[1] = time.time() + 3600
+        db = _Db().session()
+        try:
+            with patch("campus.tunnel.in_auto_window", return_value=False):
+                sess = tunnel.ensure(db, wait_seconds=0, manual=True)
+            self.assertIsNotNone(sess, "管理员手动连接应清掉失败/冷却缓存重试")
+            self.assertEqual(tunnel.account.user_id, 1)
+        finally:
+            db.close()
+
+    def test_status_exposes_window_and_fixed_port_fields(self):
+        cfg = _Cfg()
+        tunnel = SharedTunnel(cfg, _FakeDocker(), _FakeSessions(), _Selector([]))
+        with patch("campus.tunnel.in_auto_window", return_value=False):
+            st = tunnel.status()
+        self.assertFalse(st["connected"])
+        self.assertEqual(st["status"], "none")
+        self.assertEqual(st["socks_port"], 19080)
+        self.assertFalse(st["auto_window"])
+        self.assertEqual(st["auto_window_start"], "06:00")
+        self.assertEqual(st["auto_window_end"], "23:00")
+        self.assertTrue(st["manual_required"])
+        with patch("campus.tunnel.in_auto_window", return_value=False):
+            view = tunnel.view(7, "student-7", "pwd-7")
+            self.assertEqual(view.status, "none")
 
 
 class _ViewOwner:

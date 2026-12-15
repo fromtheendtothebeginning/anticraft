@@ -22,9 +22,9 @@ class Config:
     mem_limit = os.environ.get("CAMPUS_MEM_LIMIT", "256m")
     # 共享隧道（CAMPUS_SHARED_TUNNEL=1）：一条常驻 EasyConnect，重连时随机复用一位用户的账号。
     shared_tunnel = os.environ.get("CAMPUS_SHARED_TUNNEL", "0") == "1"
-    # 默认放在 10000-18000（与旧 per-user 端口同一段，云安全组通常已放行）；
-    # 10000/10001 不会被 _deterministic_ports 的真实 user_id 占用。
-    tunnel_socks_port = _int_env("CAMPUS_TUNNEL_SOCKS_PORT", 10000)
+    # 固定 SOCKS5 端口 10000（对外唯一入口，App / 用户端只用这个端口）；
+    # 不再读 CAMPUS_TUNNEL_SOCKS_PORT，避免服务器旧配置把它改到别处。
+    tunnel_socks_port = 10000
     tunnel_http_port = _int_env("CAMPUS_TUNNEL_HTTP_PORT", 10001)
     tunnel_concurrency = _int_env("CAMPUS_TUNNEL_CONCURRENCY", 2)
     # 逗号分隔的 user_id 白名单；留空 = 所有已配置凭据的活跃用户都可被选中。

@@ -20,6 +20,17 @@ const STUDENT_LABELS = [
 
 const VALID_FEATURES = ['score', 'grades', 'ecard', 'electricity', 'activities']
 
+// 站点还没有页面的功能（App 端已有）——主页只显示卡片占位，点了没有实际页面。
+// key 对应 i18n campusService.pending.<key>/<key>Desc，增删只动这里 + zh.json。
+const PENDING_FEATURES = [
+  { key: 'signed' },       // 已报名活动
+  { key: 'credits' },      // 二课加分明细
+  { key: 'academic' },     // 学业情况
+  { key: 'evaluate' },     // 学生评教
+  { key: 'courseSelect' }, // 抢课
+  { key: 'scan' },         // 扫码签到
+]
+
 const KIND_LABELS = {
   score: 'campusService.query.score',
   grades: 'campusService.query.grades',
@@ -526,8 +537,6 @@ export default function CampusServicePage() {
   // ── VPN 连接状态 ──
   const [status, setStatus] = useState(null)
   const [unavailable, setUnavailable] = useState('')
-  const [statusBusy, setStatusBusy] = useState(false)
-  const [credBanner, setCredBanner] = useState(false)
   const [copyLabel, setCopyLabel] = useState('') // 显示「已复制」的 key
 
   // ── 查询结果 ──
@@ -615,12 +624,15 @@ export default function CampusServicePage() {
     fetchStatus()
   }, [token, fetchStatus])
 
-  const shouldPoll = !!(status && !unavailable && (status.status === 'creating' || status.status === 'connecting'))
   useEffect(() => {
-    if (!token || !shouldPoll) return
-    const timer = setInterval(fetchStatus, 3000)
+    if (!token || unavailable) return
+    // 连接中 3 秒轮询；其他状态 15 秒慢轮询，管理员在后台手动连上后页面也能自动刷新
+    const inFlight = status && (status.status === 'creating' || status.status === 'connecting')
+    const delay = inFlight ? 3000 : (status ? 15000 : 0)
+    if (!delay) return
+    const timer = setInterval(fetchStatus, delay)
     return () => clearInterval(timer)
-  }, [token, shouldPoll, unavailable, fetchStatus])
+  }, [token, unavailable, status, fetchStatus])
 
   // VPN 自动连接有了结论（连上 / 失败）后清除「自动连接中」提示，让位给状态卡或错误信息
   useEffect(() => {
@@ -685,62 +697,6 @@ export default function CampusServicePage() {
   useEffect(() => {
     if (isSubPage && feature === 'electricity') fetchElecHistory()
   }, [isSubPage, feature, fetchElecHistory])
-
-  // ── 连接 / 断开 ──
-  const handleConnect = async () => {
-    if (!token || statusBusy || busyRef.current) return
-    const ep = epochRef.current
-    setStatusBusy(true)
-    setErrMsg('')
-    setCredBanner(false)
-    try {
-      const res = await apiFetch('/api/campus/connect', { method: 'POST' })
-      const b = await res.json().catch(() => null)
-      if (ep !== epochRef.current) return
-      if (res.status === 503) {
-        setUnavailable((b && b.detail) ? String(b.detail) : t('campusService.serverUnavailable'))
-        return
-      }
-      if (!res.ok) {
-        setCredBanner(true)
-        return
-      }
-      setStatus(b)
-      setUnavailable('')
-    } catch {
-      if (ep === epochRef.current) setErrMsg(t('campusService.error'))
-    } finally {
-      setStatusBusy(false)
-    }
-  }
-
-  const handleDisconnect = async () => {
-    if (!token || statusBusy || busyRef.current) return
-    setStatusBusy(true)
-    try {
-      await apiFetch('/api/campus/disconnect', { method: 'POST' })
-    } catch { /* 忽略 */ }
-    epochRef.current += 1
-    setStatusBusy(false)
-    setQBusy(null)
-    setScoreData(null)
-    setGradeData(null)
-    setGradeTerms([])
-    setGradeTerm('')
-    setEcardData(null)
-    setEcardCount(0)
-    setActData(null)
-    setActDetails({})
-    setActViaPool(false)
-    setVpnConnecting(false)
-    setCaptcha(null)
-    setCapInput('')
-    setErrMsg('')
-    setAutoCaptchaUsed(false)
-    fetchStatus()
-    // 断开后回到主页
-    if (isSubPage) navigate('/tools/campus-service')
-  }
 
   // ── 结果写入 ──
   const applyResult = (kind, data, autoCaptcha) => {
@@ -1071,17 +1027,11 @@ export default function CampusServicePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isSubPage, feature, connected, cacheFeature])
 
-  const goFillCreds = () => {
-    localStorage.setItem('my_tab', 'campus')
-    navigate('/my')
-  }
-
-  const handleCopyProxy = (kind) => {
-    if (!status || !status.host) return
-    const port = kind === 'socks' ? status.socks_port : status.http_port
-    const addr = `${status.host}:${port}`
-    copyText(addr)
-    setCopyLabel(kind)
+  const handleCopyProxy = () => {
+    const port = status && status.socks_port
+    if (!port) return
+    copyText(String(port))
+    setCopyLabel('socks')
     setTimeout(() => setCopyLabel(''), 1500)
   }
 
@@ -1115,9 +1065,6 @@ export default function CampusServicePage() {
             <>
               <span className="cs-badge cs-badge-ok">{t('campusService.connected')}</span>
               {status.student_id_masked && <span className="cs-status-sid">{t('campusService.studentId', { sid: status.student_id_masked })}</span>}
-              <button className="btn btn-secondary" onClick={handleDisconnect} disabled={statusBusy || !!qBusy}>
-                {statusBusy ? t('campusService.disconnecting') : t('campusService.disconnect')}
-              </button>
             </>
           ) : inFlight ? (
             <>
@@ -1128,27 +1075,20 @@ export default function CampusServicePage() {
           ) : (
             <>
               <span className={`cs-badge ${st === 'failed' ? 'cs-badge-danger' : 'cs-badge-muted'}`}>{st === 'failed' ? t('campusService.failed') : t('campusService.notConnected')}</span>
-              <button className="btn btn-primary" onClick={handleConnect} disabled={statusBusy || !!qBusy}>
-                {statusBusy ? t('campusService.connecting') : t('campusService.connect')}
-              </button>
             </>
           )}
         </div>
         {st === 'failed' && status.error && <p className="cs-status-err">{status.error}</p>}
-        {connected && status.host && (
+        {!connected && !inFlight && (
+          <p className="cs-status-hint">{t('campusService.autoWindowHint')}</p>
+        )}
+        {connected && status.socks_port && (
           <div className="cs-proxy-info">
             <div className="cs-proxy-row">
-              <span className="cs-proxy-label">{t('campusService.proxy.socks')}</span>
-              <span className="cs-proxy-addr">{status.host}:{status.socks_port}</span>
-              <button type="button" className="cs-proxy-copy" onClick={() => handleCopyProxy('socks')}>
+              <span className="cs-proxy-label">{t('campusService.proxy.port')}</span>
+              <span className="cs-proxy-addr">{status.socks_port}</span>
+              <button type="button" className="cs-proxy-copy" onClick={handleCopyProxy}>
                 {copyLabel === 'socks' ? t('campusService.proxy.copied') : t('campusService.proxy.copy')}
-              </button>
-            </div>
-            <div className="cs-proxy-row">
-              <span className="cs-proxy-label">{t('campusService.proxy.http')}</span>
-              <span className="cs-proxy-addr">{status.host}:{status.http_port}</span>
-              <button type="button" className="cs-proxy-copy" onClick={() => handleCopyProxy('http')}>
-                {copyLabel === 'http' ? t('campusService.proxy.copied') : t('campusService.proxy.copy')}
               </button>
             </div>
           </div>
@@ -1714,6 +1654,18 @@ export default function CampusServicePage() {
               <span className="cs-qcard-state">{'›'}</span>
             </Link>
           </div>
+
+          {/* 站点还没有页面的功能：只出卡片（标明「未上线」），点了没有实际页面 */}
+          <h2 className="cs-queries-title">{t('campusService.pendingTitle')}</h2>
+          <div className="cs-queries cs-pending">
+            {PENDING_FEATURES.map(item => (
+              <button key={item.key} type="button" className="cs-qcard cs-qcard-soon" disabled title={t('campusService.pendingHint')}>
+                <span className="cs-qcard-name">{t(`campusService.pending.${item.key}`)}</span>
+                <span className="cs-qcard-desc">{t(`campusService.pending.${item.key}Desc`)}</span>
+                <span className="cs-qcard-state">{t('campusService.pendingBadge')}</span>
+              </button>
+            ))}
+          </div>
         </>
       )}
     </>
@@ -1777,16 +1729,6 @@ export default function CampusServicePage() {
         {!token && (
           <div className="tool-login-hint">
             {t('campusService.needLogin')}<Link to="/auth">{t('campusService.goAuth')}</Link>
-          </div>
-        )}
-
-        {credBanner && (
-          <div className="cs-banner">
-            <div className="cs-banner-main">
-              <p className="cs-banner-title">{t('campusService.notConfigured')}</p>
-              <p className="cs-banner-hint">{t('campusService.notConfiguredHint')}</p>
-            </div>
-            <button className="btn btn-primary" onClick={goFillCreds}>{t('campusService.goFill')}</button>
           </div>
         )}
 

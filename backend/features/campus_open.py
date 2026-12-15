@@ -87,6 +87,10 @@ def _ensure_connected(m, user_id, sid, vpn_pwd, db=None):
     if tunnel is not None:
         sess = tunnel.ensure(db, wait_seconds=CONNECT_WAIT_SECONDS)
         if sess is None:
+            from campus.tunnel import in_auto_window, outside_window_error
+            cur = tunnel.current_session() if hasattr(tunnel, "current_session") else None
+            if not in_auto_window() and not (cur and cur.status in ("creating", "connecting")):
+                raise HTTPException(status_code=409, detail=outside_window_error())
             err = tunnel.last_error or "共享隧道正在建立"
             if "没有可用账号" in err or "凭据" in err:
                 raise HTTPException(status_code=502, detail=err)

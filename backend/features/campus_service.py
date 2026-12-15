@@ -170,6 +170,7 @@ def _decrypt_or_400(blob):
 # ============================================================
 
 def _session_payload(sess, docker=None) -> dict:
+    from campus.tunnel import in_auto_window
     m = _get_managers()
     cfg = m.get("cfg")
     shared = bool(m.get("tunnel"))
@@ -197,6 +198,7 @@ def _session_payload(sess, docker=None) -> dict:
         "http_port": sess.http_port,
         "host": host,
         "shared": shared,
+        "auto_window": in_auto_window(),
     }
 
 
@@ -269,6 +271,10 @@ def _connected_client(current_user, db):
     if tunnel is not None:
         sess = tunnel.ensure(db, wait_seconds=TUNNEL_WAIT_SECONDS)
         if sess is None:
+            from campus.tunnel import in_auto_window, outside_window_error
+            cur = tunnel.current_session() if hasattr(tunnel, "current_session") else None
+            if not in_auto_window() and not (cur and cur.status in ("creating", "connecting")):
+                raise HTTPException(status_code=409, detail=outside_window_error())
             raise _VpnConnecting()
         view = tunnel.view(current_user.id, c.student_id, _decrypt_or_400(c.vpn_password_enc))
         view.last_used_at = time.time()   # 轮询器据此避让最近有站内请求的账号

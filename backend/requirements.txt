@@ -1,5 +1,6 @@
 fastapi==0.115.0
 uvicorn[standard]==0.30.6
+python-multipart==0.0.20
 sqlalchemy==2.0.35
 mysql-connector-python==8.4.0
 pymysql==1.1.1

@@ -12,7 +12,8 @@ import './AdminDownloadsPanel.css'
  * 公开下载走 GET /api/dl/{token}（无需登录，token 即凭据）。
  */
 
-const MAX_MB = 10
+const MAX_MB = 5 * 1024        // 单个文件上限 5GB（后端 downloads.py 的 _MAX_BYTES 同步）
+const MAX_LABEL = '5GB'
 
 function fmtSize(n) {
   if (!n) return '0 B'
@@ -25,11 +26,41 @@ function fmtSize(n) {
 
 const fullUrl = (path) => `${window.location.origin}${path}`
 
+// 上传走 XHR 而不是 fetch：只有 XHR 能拿到实时上传进度（大文件（GB 级）必须要进度条）
+function uploadWithProgress(url, method, formData, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open(method, url, true)
+    const token = localStorage.getItem('token')
+    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total)
+    }
+    xhr.onerror = () => reject(new Error('network'))
+    xhr.onabort = () => reject(new Error('abort'))
+    xhr.onload = () => {
+      let body = null
+      try { body = JSON.parse(xhr.responseText) } catch { body = null }
+      if (xhr.status === 401) {
+        localStorage.removeItem('token')
+        localStorage.removeItem('user')
+        window.location.href = '/auth'
+        reject(new Error('unauthorized'))
+        return
+      }
+      resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, body })
+    }
+    xhr.send(formData)
+  })
+}
+
 export default function AdminDownloadsPanel() {
   const [loading, setLoading] = useState(true)
   const [loadErr, setLoadErr] = useState(false)
   const [files, setFiles] = useState([])
+  const [backups, setBackups] = useState(null)       // 「站点最新备份」（apk / market 产物目录）
   const [uploadFile, setUploadFile] = useState(null)
+  const [progress, setProgress] = useState(0)        // 上传进度 0-100（大文件用）
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
@@ -49,6 +80,7 @@ export default function AdminDownloadsPanel() {
       const body = await res.json().catch(() => null)
       if (!res.ok || !body) { setLoadErr(true); return }
       setFiles(body.files || [])
+      setBackups(body.backups || null)
     } catch {
       setLoadErr(true)
     } finally {
@@ -76,7 +108,7 @@ export default function AdminDownloadsPanel() {
     setErr('')
     const f = e.target.files?.[0] || null
     if (f && f.size > MAX_MB * 1024 * 1024) {
-      setErr(t('adminDownloads.err.tooLarge', { size: MAX_MB }))
+      setErr(t('adminDownloads.err.tooLarge', { size: MAX_LABEL }))
       e.target.value = ''
       setUploadFile(null)
       return
@@ -88,12 +120,14 @@ export default function AdminDownloadsPanel() {
     setErr('')
     if (!uploadFile) { setErr(t('adminDownloads.err.pickFile')); return }
     setBusy(true)
+    setProgress(0)
     try {
       const fd = new FormData()
       fd.append('file', uploadFile)
       if (note.trim()) fd.append('note', note.trim())
-      const res = await apiFetch('/api/admin/downloads', { method: 'POST', body: fd })
-      const body = await res.json().catch(() => null)
+      const res = await uploadWithProgress('/api/admin/downloads', 'POST', fd,
+        (loaded, total) => setProgress(total ? Math.min(100, Math.round((loaded / total) * 100)) : 0))
+      const body = res.body
       if (!res.ok) {
         setErr(t('adminDownloads.err.uploadFailed', { error: body?.detail || t('adminDownloads.err.network') }))
         return
@@ -107,6 +141,7 @@ export default function AdminDownloadsPanel() {
       setErr(t('adminDownloads.err.uploadFailed', { error: t('adminDownloads.err.network') }))
     } finally {
       setBusy(false)
+      setProgress(0)
     }
   }
 
@@ -120,7 +155,7 @@ export default function AdminDownloadsPanel() {
     setErr('')
     const f = e.target.files?.[0] || null
     if (f && f.size > MAX_MB * 1024 * 1024) {
-      setErr(t('adminDownloads.err.tooLarge', { size: MAX_MB }))
+      setErr(t('adminDownloads.err.tooLarge', { size: MAX_LABEL }))
       e.target.value = ''
       setEditing(prev => (prev ? { ...prev, file: null } : prev))
       return
@@ -133,13 +168,15 @@ export default function AdminDownloadsPanel() {
     if (!editing.name.trim()) { setErr(t('adminDownloads.err.nameRequired')); return }
     setBusy(true)
     setErr('')
+    setProgress(0)
     try {
       const fd = new FormData()
       fd.append('name', editing.name.trim())
       fd.append('note', editing.note.trim())
       if (editing.file) fd.append('file', editing.file)
-      const res = await apiFetch(`/api/admin/downloads/${editing.id}`, { method: 'PUT', body: fd })
-      const body = await res.json().catch(() => null)
+      const res = await uploadWithProgress(`/api/admin/downloads/${editing.id}`, 'PUT', fd,
+        (loaded, total) => setProgress(total ? Math.min(100, Math.round((loaded / total) * 100)) : 0))
+      const body = res.body
       if (!res.ok) {
         setErr(t('adminDownloads.err.saveFailed', { error: body?.detail || t('adminDownloads.err.network') }))
         return
@@ -150,8 +187,12 @@ export default function AdminDownloadsPanel() {
       setErr(t('adminDownloads.err.saveFailed', { error: t('adminDownloads.err.network') }))
     } finally {
       setBusy(false)
+      setProgress(0)
     }
   }
+
+  // 站点产物（备份）是静态文件，直接在新标签页打开/下载，不经下载表
+  const openArtifact = (path) => window.open(fullUrl(path), '_blank', 'noopener')
 
   const removeFile = async (f) => {
     setConfirm(null)
@@ -167,6 +208,47 @@ export default function AdminDownloadsPanel() {
     } catch {
       setErr(t('adminDownloads.err.deleteFailed', { error: t('adminDownloads.err.network') }))
     }
+  }
+
+  // ── 站点最新备份：服务器产物目录（apk / market）里最新的一份，直接给链接 ──
+  const renderBackups = () => {
+    const groups = (backups?.groups || []).filter(g => g && g.latest)
+    if (groups.length === 0) return null
+    return (
+      <section className="adl-backups">
+        <div className="adl-head">
+          <h3 className="adl-backups-title">{t('adminDownloads.backupTitle')}</h3>
+          <p className="adl-sub">{t('adminDownloads.backupSubtitle')}</p>
+        </div>
+        <div className="adl-backup-list">
+          {groups.map(g => (
+            <div key={g.key} className="adl-backup">
+              <span className="adl-backup-head">
+                <strong>{g.label}</strong>
+                <em className="adl-backup-meta">
+                  {g.latest.name} · {fmtSize(g.latest.size)}
+                  {g.updated_at ? ` · ${fmtDateTimeMinute(g.updated_at)}` : ''}
+                  {` · ${t('adminDownloads.backupCount', { n: g.count })}`}
+                </em>
+              </span>
+              <span className="adl-backup-ops">
+                <ActionButton
+                  size="sm"
+                  disabled={copied === `b${g.key}`}
+                  onClick={() => copyText(fullUrl(g.latest.path), `b${g.key}`)}
+                >
+                  {copied === `b${g.key}` ? t('adminDownloads.copied') : t('adminDownloads.copy')}
+                </ActionButton>
+
+                <ActionButton variant="secondary" size="sm" onClick={() => openArtifact(g.latest.path)}>
+                  {t('adminDownloads.openLink')}
+                </ActionButton>
+              </span>
+            </div>
+          ))}
+        </div>
+      </section>
+    )
   }
 
   return (
@@ -195,10 +277,17 @@ export default function AdminDownloadsPanel() {
           onChange={e => setNote(e.target.value)}
         />
         <ActionButton onClick={handleUpload} disabled={busy}>
-          {busy ? t('adminDownloads.uploading') : t('adminDownloads.upload')}
+          {busy && progress > 0 ? t('adminDownloads.uploadingPct', { pct: progress }) : busy ? t('adminDownloads.uploading') : t('adminDownloads.upload')}
         </ActionButton>
-        <p className="adl-hint">{t('adminDownloads.hint', { size: MAX_MB })}</p>
+        {busy && progress > 0 && (
+          <div className="adl-progress" role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
+            <span className="adl-progress-fill" style={{ width: `${progress}%` }} />
+          </div>
+        )}
+        <p className="adl-hint">{t('adminDownloads.hint', { size: MAX_LABEL })}</p>
       </div>
+
+      {renderBackups()}
 
       {err && <div className="adl-err">{err}</div>}
 

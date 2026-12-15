@@ -18,12 +18,21 @@ STARTUP_DELAY = 90  # 等 Docker / 数据库就绪，也覆盖部署重启后的
 
 def _loop():
     import features.campus_service as cs
+    from campus.tunnel import AUTO_WINDOW_TEXT, in_auto_window
 
     time.sleep(STARTUP_DELAY)
     last_state = None
     while True:
         delay = 60
         try:
+            if not in_auto_window():
+                # 非自动时段（北京时间 23:00–06:00）不自动发起/重连；
+                # 管理员可以在后台手动连接，已连上的隧道保持可用。
+                if last_state != "outside":
+                    _log("[campus-tunnel] 非自动连接时段（%s），仅支持管理员手动连接" % AUTO_WINDOW_TEXT)
+                    last_state = "outside"
+                time.sleep(delay)
+                continue
             m = cs._get_managers()
             if "error" in m:
                 _log("[campus-tunnel] 跳过：校园服务未就绪 %s" % str(m["error"])[:160])

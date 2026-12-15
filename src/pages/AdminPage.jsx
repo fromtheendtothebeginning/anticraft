@@ -7,6 +7,7 @@ import { CONTACT_ICON_OPTIONS, ContactIcon } from '../components/Icons'
 import { BLOG_CATEGORIES as CATEGORIES } from '../constants'
 import BindAppsPanel from '../features/account-binding/BindAppsPanel'
 import AdminDownloadsPanel from '../features/admin-downloads/AdminDownloadsPanel'
+import AdminCampusPanel from '../features/admin-campus/AdminCampusPanel'
 import { t } from '../i18n'
 import { apiFetch } from '../utils/api'
 import { fmtDateTimeMinute } from '../utils/format'
@@ -462,6 +463,7 @@ function AdminPage() {
           <button className={`admin-tab ${tab === 'leetcode' ? 'active' : ''}`} onClick={() => setTab('leetcode')}>{t('admin.tabs.leetcode')}</button>
           <button className={`admin-tab ${tab === 'bindApps' ? 'active' : ''}`} onClick={() => setTab('bindApps')}>{t('admin.tabs.bindApps')}</button>
           <button className={`admin-tab ${tab === 'downloads' ? 'active' : ''}`} onClick={() => setTab('downloads')}>{t('admin.tabs.downloads')}</button>
+          <button className={`admin-tab ${tab === 'campus' ? 'active' : ''}`} onClick={() => setTab('campus')}>{t('admin.tabs.campus')}</button>
         </div>
 
         {error && <div className="admin-error">{error}</div>}
@@ -952,6 +954,9 @@ function AdminPage() {
 
         {/* 文件下载（上传文件生成公开下载链接） */}
         {tab === 'downloads' && <AdminDownloadsPanel />}
+
+        {/* 校园网（共享 VPN 隧道状态 + 手动连接） */}
+        {tab === 'campus' && <AdminCampusPanel />}
       </div>
 
       <Modal

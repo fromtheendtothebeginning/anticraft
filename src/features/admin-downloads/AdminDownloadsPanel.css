@@ -310,3 +310,85 @@
   outline: none;
   border-color: var(--accent-1);
 }
+
+/* ── 上传进度条（大文件） ── */
+.adl-progress {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-color);
+  overflow: hidden;
+}
+
+.adl-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent-1);
+  transition: width 0.15s linear;
+}
+
+/* ── 站点最新备份 ── */
+.adl-backups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 20px 22px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: 14px;
+}
+
+.adl-backups-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-primary);
+}
+
+.adl-backup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.adl-backup {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+}
+
+.adl-backup-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.adl-backup-head strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.adl-backup-meta {
+  font-size: 12px;
+  font-style: normal;
+  line-height: 1.6;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.adl-backup-ops {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+

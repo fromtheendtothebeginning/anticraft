@@ -403,6 +403,51 @@ class UserTimetable(Base):
 
 
 # ============================================================
+# 情侣课表配对 —— 邀请码配对 + 双方课表互看（只读）
+# ============================================================
+
+
+class CoupleInvite(Base):
+    """情侣配对邀请码 —— 每用户同时最多一个，10 分钟内有效"""
+    __tablename__ = "couple_invites"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False, index=True, comment="发起用户 ID")
+    code = Column(String(12), unique=True, nullable=False, index=True, comment="6 位配对码（字母表无 0O1I）")
+    expires_at = Column(DateTime(timezone=True), nullable=False, comment="过期时间（UTC）")
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), comment="创建时间")
+
+    def __repr__(self):
+        return f"<CoupleInvite(user_id={self.user_id}, code='{self.code}')>"
+
+
+class CouplePair(Base):
+    """情侣配对关系 —— 小 ID 恒放 user_low_id，一对用户只会有一行"""
+    __tablename__ = "couple_pairs"
+    __table_args__ = (UniqueConstraint("user_low_id", "user_high_id", name="uq_couple_pair"),)
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    user_low_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True, comment="较小的用户 ID")
+    user_high_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True, comment="较大的用户 ID")
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), comment="配对时间")
+
+    def __repr__(self):
+        return f"<CouplePair(low={self.user_low_id}, high={self.user_high_id})>"
+
+
+class CoupleTimetable(Base):
+    """情侣共享课表 —— 每用户一份 JSON，配对后对方只读可见"""
+    __tablename__ = "couple_timetables"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, comment="所属用户 ID")
+    data = Column(JSON, nullable=False, default=dict, comment="课表数据（与 user_timetables 同结构）")
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="更新时间")
+
+    def __repr__(self):
+        return f"<CoupleTimetable(user_id={self.user_id})>"
+
+
+# ============================================================
 # 校园数据快照 —— 服务端每小时轮询一次，App 直接读最新缓存
 # ============================================================
 

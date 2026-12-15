@@ -1,0 +1,160 @@
+/* 管理后台 → 校园网（AdminCampusPanel，acn- 前缀） */
+
+.acn-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.acn-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.acn-head h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-primary);
+}
+
+.acn-sub {
+  margin: 0;
+  max-width: 68ch;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text-secondary);
+}
+
+.acn-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px 22px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: 14px;
+}
+
+.acn-status-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.acn-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.acn-connect {
+  margin-left: auto;
+}
+
+.acn-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  border: 1px solid var(--border-color);
+}
+
+.acn-badge-ok {
+  background: var(--success-soft, rgba(22, 163, 74, 0.12));
+  border-color: var(--success, #2ea043);
+  color: var(--success, #2ea043);
+}
+
+.acn-badge-busy {
+  background: var(--accent-1-soft);
+  border-color: var(--accent-1-border);
+  color: var(--accent-1);
+}
+
+.acn-badge-danger {
+  background: var(--danger-soft-strong);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.acn-badge-muted {
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+}
+
+.acn-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: acn-spin 0.8s linear infinite;
+}
+
+@keyframes acn-spin {
+  to { transform: rotate(360deg); }
+}
+
+.acn-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px 20px;
+  margin: 0;
+}
+
+.acn-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+}
+
+.acn-item dt {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.acn-item dd {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-primary);
+  line-height: 1.5;
+  word-break: break-all;
+}
+
+.acn-window-tag {
+  display: inline-block;
+  margin-left: 8px;
+  font-size: 12px;
+  color: var(--accent-1);
+}
+
+.acn-err {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--danger-soft-strong);
+  border: 1px solid var(--danger-border);
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+.acn-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}

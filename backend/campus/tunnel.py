@@ -13,6 +13,7 @@
 import random
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import aisettings
 from database import SessionLocal
@@ -20,6 +21,22 @@ from models import CampusCred, User
 
 
 TUNNEL_KEY = 900000  # 保留段：避开真实 user_id；旧共享池也用过 900000+
+
+# 自动保持隧道的时段（北京时间，含 06:00、不含 23:00）。
+AUTO_START_HOUR = 6
+AUTO_END_HOUR = 23
+AUTO_WINDOW_TEXT = "%02d:00–%02d:00" % (AUTO_START_HOUR, AUTO_END_HOUR)
+_BEIJING_TZ = timezone(timedelta(hours=8))  # 中国无夏令时，避免依赖 tzdata
+
+
+def in_auto_window(now=None):
+    """当前是否处于自动保活时段（北京时间 06:00–23:00）。"""
+    dt = datetime.fromtimestamp(now, tz=_BEIJING_TZ) if now is not None else datetime.now(_BEIJING_TZ)
+    return AUTO_START_HOUR <= dt.hour < AUTO_END_HOUR
+
+
+def outside_window_error():
+    return "当前不在自动连接时段（%s），请联系管理员在管理后台「校园网」手动连接校园网" % AUTO_WINDOW_TEXT
 
 
 def _mask_sid(sid):
@@ -109,7 +126,7 @@ class SessionView:
     @property
     def status(self):
         sess = self._sess()
-        return sess.status if sess is not None else "failed"
+        return sess.status if sess is not None else "none"
 
     @property
     def error(self):
@@ -212,14 +229,23 @@ class SharedTunnel:
 
     def status(self):
         sess = self.current_session()
+        auto_win = in_auto_window()
+        connected = bool(sess and sess.status == "connected" and self.healthy())
+        inflight = bool(sess and sess.status in ("creating", "connecting"))
         return {
             "enabled": self.enabled,
-            "connected": bool(sess and sess.status == "connected" and self.healthy()),
+            "connected": connected,
             "status": sess.status if sess is not None else "none",
             "error": (sess.error if sess is not None else self._last_error),
             "account_user_id": self._account.user_id if self._account else None,
             "account_student_masked": _mask_sid(self._account.student_id) if self._account else None,
             "reconnects": self._reconnects,
+            "socks_port": self.cfg.tunnel_socks_port,
+            "http_port": self.cfg.tunnel_http_port,
+            "auto_window": auto_win,
+            "auto_window_start": "%02d:00" % AUTO_START_HOUR,
+            "auto_window_end": "%02d:00" % AUTO_END_HOUR,
+            "manual_required": (not connected and not inflight and not auto_win),
         }
 
     # ------------------------------------------------------------------ 账号活跃度
@@ -330,13 +356,28 @@ class SharedTunnel:
         except Exception as e:
             self.log("[campus-tunnel] 清理旧连接失败：%s" % str(e)[:120])
 
-    def ensure(self, db=None, wait_seconds=0):
-        """确保隧道可用。返回 Session 或 None；None 表示还在建/失败，调用方回 202。"""
+    def ensure(self, db=None, wait_seconds=0, manual=False):
+        """确保隧道可用。返回 Session 或 None；None 表示还在建/失败/非自动时段。
+
+        自动调用方（supervisor / 查询 / 状态轮询）走 manual=False：非自动时段
+        （北京时间 23:00–06:00）不发起新连接也不重连，已经健康的隧道照常复用。
+        管理员手动连接走 manual=True：任何时段都可发起，并清掉失败/冷却缓存重试。
+        """
         if not self.enabled:
             return None
         if self.healthy():
             self._reset_sockets_once()
             return self.current_session()
+
+        if not manual and not in_auto_window():
+            sess = self.current_session()
+            if sess is not None and sess.status in ("creating", "connecting"):
+                return self._wait(wait_seconds)
+            self._last_error = outside_window_error()
+            return None
+        if manual:
+            self._bad.clear()
+            self._cooldown.clear()
 
         own_db = False
         if db is None:
