@@ -210,9 +210,23 @@ class DektClient:
 
     # ==================== 统一认证 CAS（学工/校园卡共用） ====================
 
+    def _reset_sessions_on_credential_change(self, student_id, password):
+        """换了学号或密码：旧 CAS / 教务会话和待验证码状态全部作废。"""
+        if self.student_id == student_id and self._password == password:
+            return False
+        self.session = None
+        self.pending = None
+        self.jwxt_session = None
+        self.jwxt_pending = None
+        self.pending_kind = None
+        return True
+
     def prepare_login(self, student_id, password):
         """开始 CAS 登录，返回待完成状态（含验证码图片 bytes）或 None(已登录)。"""
         with self.lock:
+            # App 随抢课等请求带来的学号/密码可能变化：换人就先丢掉旧 CAS/教务会话，
+            # 不能在别人的登录态上继续 prepare/complete。
+            self._reset_sessions_on_credential_change(student_id, password)
             self.student_id = student_id
             self._password = password
             if self.session is not None:
@@ -779,6 +793,11 @@ class DektClient:
     def prepare_jwxt_login(self, student_id, password):
         """准备教务系统(jwxt)登录：抓 csrftoken + 公钥加密密码 + 验证码"""
         with self.lock:
+            # 用户的学号 / 密码可能由 App 请求带入并变化：换了人就必须丢掉旧登录态，
+            # 否则会复用上一个账号的教务会话去查/选课。
+            self._reset_sessions_on_credential_change(student_id, password)
+            self.student_id = student_id
+            self._password = password
             if self.jwxt_session is not None:
                 return None
             s = self._http()
@@ -846,6 +865,33 @@ class DektClient:
                         err = m2.group(0).strip()
                 raise DektError(err or "教务登录失败（验证码错误或账号密码错误）")
             self.jwxt_session = p.http
+
+    def adopt_jwxt_via_cas(self):
+        """用已登录的统一认证会话，经学校门户→教务单点入口接管教务会话。
+
+        SIT 2026 级等账号的正方教务密码与统一认证密码不同，服务器模式不能拿统一
+        认证密码去提交教务账号密码表单；这里复用 prepare_login 建好的 CAS 会话，
+        走 /sso/jziotlogin 拿 ticket 建立 jwxt_session（只登录，不提交选课）。
+        """
+        with self.lock:
+            if self.session is None:
+                raise DektError("统一身份认证尚未登录，无法进入教务系统")
+            s = self.session
+            _net("教务系统单点登录", lambda: s.get(
+                self.jxw_base + "/sso/jziotlogin", timeout=30))
+            check = _net("教务系统", lambda: s.get(
+                self.jxw_base + "/jwglxt/xtgl/index_initMenu.html",
+                timeout=30, allow_redirects=False))
+            text = check.text or ""
+            if (check.status_code not in (200, 204)
+                    or "login_slogin" in text
+                    or "login_getPublicKey" in text):
+                # CAS 会话本身也过期了：清掉它让上层重新走统一认证（必要时弹验证码）。
+                self.session = None
+                self.pending = None
+                self.pending_kind = None
+                raise DektError("统一身份认证进入教务系统失败，登录已失效，请重新查询")
+            self.jwxt_session = s
 
     def fetch_grades(self, student_id, xnm="", xqm=""):
         """查询成绩：返回课程列表 + 总绩点(成绩/10-5, 满绩点5.0)。

@@ -244,9 +244,27 @@ def _manual_client(current_user, db, mode):
     m = cs._get_managers()
     if "error" in m:
         raise HTTPException(status_code=503, detail="校园基础设施不可用：" + m["error"])
-    cred = cs._load_cred(current_user, db)
-    vpn_pwd = cs._decrypt_or_400(cred.vpn_password_enc)
-    sess = _ensure_connected(m, current_user.id, cred.student_id, vpn_pwd, db)
+    cred = None
+    try:
+        cred = cs._load_cred(current_user, db)
+    except HTTPException:
+        cred = None
+    # 抢课等接口可能用 App 随请求带来的学号 / 密码登录了统一认证或教务
+    # （与站内配置不同）：验证码提交 / 换一张必须沿用同一个账号，否则会拿错账号
+    # 去 complete_login / complete_jwxt_login。
+    sid = ""
+    pwd = ""
+    client = m["dekt"].clients.get(current_user.id)
+    if client is not None and client.student_id:
+        sid = client.student_id
+        pwd = client._password or ""
+    if not sid and cred:
+        sid = cred.student_id
+    if not pwd and cred and cred.vpn_password_enc:
+        pwd = cs._decrypt_or_400(cred.vpn_password_enc)
+    if not sid or not pwd:
+        raise HTTPException(status_code=400, detail="请先在「连接设置」填写学号和统一身份认证密码")
+    sess = _ensure_connected(m, current_user.id, sid, pwd, db)
     return m["dekt"].get(current_user.id, sess), sess
 
 

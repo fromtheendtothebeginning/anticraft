@@ -1,0 +1,367 @@
+# tests/test_course_select_proxy.py — 服务器模式代理抢课（全部 mock，不连教务 / 不连数据库）
+import unittest
+import threading
+from unittest.mock import patch
+
+from fastapi import HTTPException
+
+from campus import course_select as zf
+from campus.dekt import DektClient, DektError
+
+
+class _Resp:
+    def __init__(self, text="", status_code=200, data=None):
+        self.text = text
+        self.status_code = status_code
+        self._data = data
+
+    def json(self):
+        return self._data
+
+
+class _Session:
+    def __init__(self):
+        self.calls = []
+        self.next = _Resp()
+
+    def get(self, url, **kw):
+        self.calls.append(("GET", url, {}, kw))
+        return self.next
+
+    def post(self, url, **kw):
+        self.calls.append(("POST", url, kw.get("data"), kw))
+        return self.next
+
+
+class _Client:
+    def __init__(self):
+        self.jxw_base = "https://jwxt.test"
+        self.jwxt_session = _Session()
+        self.jwxt_pending = object()
+        self.aes_key = ""
+
+    def _parse_response(self, resp):
+        return resp.json() if resp._data is not None else resp.text
+
+
+class _DeadClient(_Client):
+    pass
+
+
+class CourseSelectRequestTest(unittest.TestCase):
+    def test_index_uses_expected_url_and_headers(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp("<html>ok</html>", 200)
+        html, status = zf.course_index(c)
+        self.assertEqual((html, status), ("<html>ok</html>", 200))
+        method, url, _, kw = c.jwxt_session.calls[0]
+        self.assertEqual(method, "GET")
+        self.assertIn("/jwglxt/xsxk/zzxkyzb_cxZzxkYzbIndex.html?gnmkdm=N253512&layout=default", url)
+        self.assertEqual(kw["allow_redirects"], False)
+        self.assertIn("/jwglxt/xtgl/index_initMenu.html", kw["headers"]["Referer"])
+
+    def test_dead_session_clears_session_and_raises(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp("<script>login_slogin</script>", 200)
+        with self.assertRaises(DektError) as ctx:
+            zf.course_index(c)
+        self.assertIn("教务登录已失效", str(ctx.exception))
+        self.assertIsNone(c.jwxt_session)
+        self.assertIsNone(c.jwxt_pending)
+
+    def test_offers_post_params_and_parse_json(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp(data={"tmpList": [{"kch_id": "K1"}]})
+        params = {"kch_id": "K1", "xkkz_id": "KZ", "kspage": "1"}
+        data = zf.course_offers(c, params)
+        self.assertEqual(data["tmpList"][0]["kch_id"], "K1")
+        method, url, posted, kw = c.jwxt_session.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertIn("/jwglxt/xsxk/zzxkyzb_cxZzxkYzbPartDisplay.html?gnmkdm=N253512", url)
+        self.assertEqual(posted, params)
+        self.assertEqual(kw["headers"]["X-Requested-With"], "XMLHttpRequest")
+        self.assertEqual(kw["headers"]["Origin"], "https://jwxt.test")
+
+    def test_non_json_response_raises_parse_error(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp("<html>系统维护</html>", 200)
+        with self.assertRaises(DektError) as ctx:
+            zf.course_offers(c, {})
+        self.assertIn("课程列表解析失败", str(ctx.exception))
+
+    def test_select_returns_raw_body_and_status(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp("1", 200)
+        body, status = zf.select_course(c, {"jxb_ids": "TOKEN1"})
+        self.assertEqual((body, status), ("1", 200))
+        method, url, posted, _ = c.jwxt_session.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertIn("/jwglxt/xsxk/zzxkyzbjk_xkBcZyZzxkYzb.html?gnmkdm=N253512", url)
+        self.assertEqual(posted, {"jxb_ids": "TOKEN1"})
+
+
+class _FakeClient:
+    def __init__(self, sid="old", pwd="old"):
+        self.student_id = sid
+        self._password = pwd
+        self.jwxt_session = object()
+        self.jwxt_pending = object()
+        self.socks_port = 1
+
+
+class _FakeDekt:
+    def __init__(self, cached=None):
+        self.clients = {}
+        if cached is not None:
+            self.clients[9] = cached
+        self.dropped = []
+
+    def get(self, user_id, sess):
+        c = self.clients.get(user_id)
+        if c is None or c.socks_port != sess.socks_port:
+            c = _FakeClient("", "")
+            c.socks_port = sess.socks_port
+            self.clients[user_id] = c
+        return c
+
+    def drop(self, user_id):
+        self.dropped.append(user_id)
+        self.clients.pop(user_id, None)
+
+
+class _FakeSess:
+    def __init__(self, sid, pwd):
+        self.student_id = sid
+        self.password = pwd
+        self.socks_port = 1
+        self.last_used_at = 0
+
+
+class _FakeQuery:
+    def filter(self, *a, **kw):
+        return self
+
+    def first(self):
+        return None
+
+
+class _FakeDb:
+    def query(self, *a, **kw):
+        return _FakeQuery()
+
+
+class _FakeUser:
+    id = 9
+
+
+class CourseProxyHelperTest(unittest.TestCase):
+    def test_provided_credentials_mismatch_drops_old_jwxt_session(self):
+        import features.campus_open_course_select as mod
+        dekt = _FakeDekt(_FakeClient("20190001", "old-pw"))
+        mgrs = {"dekt": dekt}
+        seen = {}
+        with patch.object(mod.cs, "_mgrs", return_value=mgrs), \
+                patch.object(mod, "_ensure_connected", side_effect=lambda m, uid, sid, pwd, db: _FakeSess(sid, pwd)), \
+                patch.object(mod, "_auto_login", side_effect=lambda client, sess, cred, uid, db, mode: (seen.update(sid=sess.student_id, pwd=sess.password), client)[1]):
+            client = mod._course_tunnel_client(_FakeUser(), _FakeDb(), "25110001", "new-pw")
+        self.assertEqual(seen, {"sid": "25110001", "pwd": "new-pw"})
+        self.assertEqual(dekt.dropped, [9])
+        self.assertEqual(client.student_id, "")
+
+    def test_missing_credentials_rejected_before_any_tunnel(self):
+        import features.campus_open_course_select as mod
+        req = mod.CourseSelectRequest(student_id="", password="")
+        with self.assertRaises(HTTPException) as ctx:
+            mod._course_call(_FakeUser(), _FakeDb(), req, lambda c: None)
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("统一身份认证密码", ctx.exception.detail)
+
+    def test_write_call_does_not_retry_session_lost(self):
+        import features.campus_open_course_select as mod
+        calls = []
+
+        def tunnel_client(*a, **kw):
+            calls.append(1)
+            c = _FakeClient("25110001", "pw")
+            c.jwxt_session = object()
+            return c
+
+        with patch.object(mod.cs, "_mgrs", return_value={"dekt": _FakeDekt()}), \
+                patch.object(mod, "_course_tunnel_client", side_effect=tunnel_client):
+            with self.assertRaises(DektError):
+                mod._run_course(_FakeUser(), _FakeDb(), "25110001", "pw",
+                                lambda c: (_ for _ in ()).throw(DektError("未登录")), False)
+        self.assertEqual(len(calls), 1, "写操作失败后不能自动重登重试")
+
+    def test_read_call_can_retry_session_lost_once(self):
+        import features.campus_open_course_select as mod
+        calls = []
+
+        def tunnel_client(*a, **kw):
+            calls.append(1)
+            c = _FakeClient("25110001", "pw")
+            c.jwxt_session = object()
+            return c
+
+        def run(c):
+            if len(calls) == 1:
+                raise DektError("未登录")
+            return "ok"
+
+        with patch.object(mod.cs, "_mgrs", return_value={"dekt": _FakeDekt()}), \
+                patch.object(mod, "_course_tunnel_client", side_effect=tunnel_client):
+            out = mod._run_course(_FakeUser(), _FakeDb(), "25110001", "pw", run, True)
+        self.assertEqual(out, "ok")
+        self.assertEqual(len(calls), 2)
+
+    def test_read_course_client_logs_in_with_cas_then_adopts_jwxt(self):
+        import features.campus_open_course_select as mod
+
+        class _AdoptClient(_FakeClient):
+            def __init__(self):
+                super().__init__("25110001", "pw")
+                self.jwxt_session = None
+                self.adopted = 0
+
+            def adopt_jwxt_via_cas(self):
+                self.adopted += 1
+                self.jwxt_session = object()
+
+        cached = _AdoptClient()
+        modes = []
+
+        def fake_auto(client, sess, cred, uid, db, mode):
+            modes.append(mode)
+            return client
+
+        with patch.object(mod.cs, "_mgrs", return_value={"dekt": _FakeDekt(cached)}), \
+                patch.object(mod, "_ensure_connected", side_effect=lambda m, uid, sid, pwd, db: _FakeSess(sid, pwd)), \
+                patch.object(mod, "_auto_login", side_effect=fake_auto):
+            got = mod._course_tunnel_client(_FakeUser(), _FakeDb(), "25110001", "pw")
+        self.assertIs(got, cached)
+        self.assertEqual(modes, ["xg"])
+        self.assertEqual(got.adopted, 1)
+        self.assertIsNotNone(got.jwxt_session)
+
+    def test_write_course_client_uses_existing_session_without_login(self):
+        import features.campus_open_course_select as mod
+
+        cached = _FakeClient("25110001", "pw")
+        cached.jwxt_session = None
+        with patch.object(mod.cs, "_mgrs", return_value={"dekt": _FakeDekt(cached)}), \
+                patch.object(mod, "_ensure_connected", side_effect=lambda m, uid, sid, pwd, db: _FakeSess(sid, pwd)), \
+                patch.object(mod, "_auto_login") as auto:
+            with self.assertRaises(DektError) as ctx:
+                mod._course_tunnel_client(
+                    _FakeUser(), _FakeDb(), "25110001", "pw", ensure_login=False)
+            self.assertIn("选课会话尚未建立", str(ctx.exception))
+            auto.assert_not_called()
+
+            cached.jwxt_session = object()
+            got = mod._course_tunnel_client(
+                _FakeUser(), _FakeDb(), "25110001", "pw", ensure_login=False)
+            self.assertIs(got, cached)
+            auto.assert_not_called()
+
+    def test_manual_captcha_for_xg_uses_request_bound_credentials(self):
+        import features.campus_open as open_mod
+
+        cached = _FakeClient("25110001", "request-pw")
+        seen = {}
+
+        def ensure(m, uid, sid, pwd, db):
+            seen.update(sid=sid, pwd=pwd)
+            return _FakeSess(sid, pwd)
+
+        with patch.object(open_mod.cs, "_get_managers", return_value={"dekt": _FakeDekt(cached)}), \
+                patch.object(open_mod.cs, "_load_cred", side_effect=HTTPException(status_code=400, detail="no cred")), \
+                patch.object(open_mod, "_ensure_connected", side_effect=ensure):
+            got, sess = open_mod._manual_client(_FakeUser(), _FakeDb(), "xg")
+        self.assertIs(got, cached)
+        self.assertEqual(seen, {"sid": "25110001", "pwd": "request-pw"})
+        self.assertEqual(sess.student_id, "25110001")
+
+    def test_course_call_forwards_write_no_login_flag(self):
+        import features.campus_open_course_select as mod
+
+        got = {}
+
+        def fake_run(current_user, db, sid, pwd, run, retry_session, **kw):
+            got.update(sid=sid, pwd=pwd, retry=retry_session, **kw)
+            return "ok"
+
+        req = mod.CourseSelectRequest(student_id=" 25110001 ", password="pw")
+        with patch.object(mod, "_run_course", side_effect=fake_run):
+            out = mod._course_call(
+                _FakeUser(), _FakeDb(), req, lambda c: None,
+                retry_session=False, ensure_login=False)
+        self.assertEqual(out, "ok")
+        self.assertEqual(got["sid"], "25110001")
+        self.assertFalse(got["retry"])
+        self.assertFalse(got["ensure_login"])
+
+
+class BackendLoginConsistencyTest(unittest.TestCase):
+    def test_credential_change_resets_all_login_states(self):
+        c = object.__new__(DektClient)
+        c.student_id = "old"
+        c._password = "old-pw"
+        c.session = object()
+        c.pending = object()
+        c.jwxt_session = object()
+        c.jwxt_pending = object()
+        c.pending_kind = "jwxt"
+
+        self.assertTrue(c._reset_sessions_on_credential_change("new", "old-pw"))
+        for attr in ("session", "pending", "jwxt_session", "jwxt_pending"):
+            self.assertIsNone(getattr(c, attr), attr)
+        self.assertIsNone(c.pending_kind)
+
+        c.student_id = "new"
+        c._password = "old-pw"
+        c.session = object()
+        self.assertFalse(c._reset_sessions_on_credential_change("new", "old-pw"))
+        self.assertIsNotNone(c.session)
+
+    def test_adopt_jwxt_via_cas_uses_sso_entry_and_verifies_session(self):
+        class _SsoSession:
+            def __init__(self, responses):
+                self.responses = list(responses)
+                self.calls = []
+
+            def get(self, url, **kw):
+                self.calls.append(url)
+                return self.responses.pop(0)
+
+        c = object.__new__(DektClient)
+        c.lock = threading.Lock()
+        c.jxw_base = "https://jwxt.test"
+        c.jwxt_session = None
+        c.pending = object()
+        c.pending_kind = "xg"
+        s = _SsoSession([_Resp(""), _Resp("<html>ok</html>", 200)])
+        c.session = s
+
+        c.adopt_jwxt_via_cas()
+        self.assertIs(c.jwxt_session, s)
+        self.assertEqual(s.calls, [
+            "https://jwxt.test/sso/jziotlogin",
+            "https://jwxt.test/jwglxt/xtgl/index_initMenu.html",
+        ])
+
+        s = _SsoSession([_Resp(""), _Resp("<html>login_slogin</html>", 200)])
+        c.session = s
+        c.jwxt_session = None
+        c.pending = object()
+        c.pending_kind = "xg"
+        with self.assertRaises(DektError) as ctx:
+            c.adopt_jwxt_via_cas()
+        self.assertIn("登录已失效", str(ctx.exception))
+        self.assertIsNone(c.session)
+        self.assertIsNone(c.pending)
+        self.assertIsNone(c.pending_kind)
+        self.assertIsNone(c.jwxt_session)
+
+
+if __name__ == "__main__":
+    unittest.main()
