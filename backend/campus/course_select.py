@@ -5,6 +5,8 @@ App 在服务器模式下把已填写的学号 / 统一身份认证密码随请�
 course_select.dart 的同一套规则构造后传上来，服务端只负责走校园网隧道请求教务。
 """
 
+import time
+
 from .dekt import DektError, _net, _page_snippet
 
 # 选课模块的 gnmkdm（正方 9.0 默认值），与 App 端 zfCourseGnmkdm 保持一致。
@@ -19,8 +21,14 @@ _ZF_SECTIONS = "/jwglxt/xsxk/zzxkyzbjk_cxJxbWithKchZzxkYzb.html"
 
 
 def _index_url(client):
-    return "%s%s?gnmkdm=%s&layout=default" % (
+    return "%s%s?doType=details&gnmkdm=%s&layout=default" % (
         client.jxw_base, _ZF_COURSE_INDEX, ZF_COURSE_GNMKDM)
+
+
+def _details_url(client):
+    return "%s%s?doType=details&_t=%d&gnmkdm=%s" % (
+        client.jxw_base, _ZF_COURSE_INDEX, int(time.time() * 1000),
+        ZF_COURSE_GNMKDM)
 
 
 def _post_url(client, path):
@@ -56,17 +64,28 @@ def _check_dead(client, resp):
 
 
 def course_index(client):
-    """选课首页：返回 (HTML, HTTP 状态码)。"""
+    """选课详情：先 GET 页面壳，再 POST 详情片段，返回 (HTML, HTTP 状态码)。"""
     _require_session(client)
-    url = _index_url(client)
-    resp = _net("选课首页", lambda: client.jwxt_session.get(
-        url,
+    page = _net("选课首页", lambda: client.jwxt_session.get(
+        _index_url(client),
         headers={"Referer": client.jxw_base + "/jwglxt/xtgl/index_initMenu.html"},
         timeout=30,
         allow_redirects=False,
     ))
-    _check_dead(client, resp)
-    return resp.text, resp.status_code
+    _check_dead(client, page)
+    if not 200 <= page.status_code < 300:
+        raise DektError("选课首页加载失败（HTTP %s）" % page.status_code)
+    details = _net("选课详情", lambda: client.jwxt_session.post(
+        _details_url(client),
+        data={"offDetails": "1", "gnmkdm": ZF_COURSE_GNMKDM, "czdmKey": "00"},
+        headers=_course_headers(client),
+        timeout=30,
+        allow_redirects=False,
+    ))
+    _check_dead(client, details)
+    if not 200 <= details.status_code < 300:
+        raise DektError("选课详情加载失败（HTTP %s）" % details.status_code)
+    return details.text, details.status_code
 
 
 def course_display(client, params):
@@ -80,10 +99,14 @@ def course_display(client, params):
         allow_redirects=False,
     ))
     _check_dead(client, resp)
+    if not 200 <= resp.status_code < 300:
+        raise DektError("选课轮次加载失败（HTTP %s）" % resp.status_code)
     return resp.text, resp.status_code
 
 
 def _json_response(client, resp, what):
+    if not 200 <= resp.status_code < 300:
+        raise DektError("%s加载失败（HTTP %s）" % (what, resp.status_code))
     j = client._parse_response(resp)
     if not isinstance(j, (dict, list)):
         raise DektError("%s解析失败：%s" % (what, _page_snippet(resp.text)))

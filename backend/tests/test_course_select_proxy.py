@@ -23,14 +23,18 @@ class _Session:
     def __init__(self):
         self.calls = []
         self.next = _Resp()
+        self.queue = []
+
+    def _reply(self):
+        return self.queue.pop(0) if self.queue else self.next
 
     def get(self, url, **kw):
         self.calls.append(("GET", url, {}, kw))
-        return self.next
+        return self._reply()
 
     def post(self, url, **kw):
         self.calls.append(("POST", url, kw.get("data"), kw))
-        return self.next
+        return self._reply()
 
 
 class _Client:
@@ -49,16 +53,41 @@ class _DeadClient(_Client):
 
 
 class CourseSelectRequestTest(unittest.TestCase):
-    def test_index_uses_expected_url_and_headers(self):
+    def test_index_fetches_shell_then_posts_details(self):
         c = _Client()
-        c.jwxt_session.next = _Resp("<html>ok</html>", 200)
+        c.jwxt_session.queue = [
+            _Resp("<html>shell</html>", 200),
+            _Resp("<html>details</html>", 200),
+        ]
         html, status = zf.course_index(c)
-        self.assertEqual((html, status), ("<html>ok</html>", 200))
+        self.assertEqual((html, status), ("<html>details</html>", 200))
+        self.assertEqual(len(c.jwxt_session.calls), 2)
         method, url, _, kw = c.jwxt_session.calls[0]
         self.assertEqual(method, "GET")
-        self.assertIn("/jwglxt/xsxk/zzxkyzb_cxZzxkYzbIndex.html?gnmkdm=N253512&layout=default", url)
+        self.assertIn(
+            "/jwglxt/xsxk/zzxkyzb_cxZzxkYzbIndex.html?doType=details&gnmkdm=N253512&layout=default",
+            url,
+        )
         self.assertEqual(kw["allow_redirects"], False)
         self.assertIn("/jwglxt/xtgl/index_initMenu.html", kw["headers"]["Referer"])
+
+        method, url, posted, kw = c.jwxt_session.calls[1]
+        self.assertEqual(method, "POST")
+        self.assertIn(
+            "/jwglxt/xsxk/zzxkyzb_cxZzxkYzbIndex.html?doType=details&_t=",
+            url,
+        )
+        self.assertIn("gnmkdm=N253512", url)
+        self.assertEqual(
+            posted,
+            {"offDetails": "1", "gnmkdm": "N253512", "czdmKey": "00"},
+        )
+        self.assertEqual(kw["allow_redirects"], False)
+        self.assertEqual(kw["headers"]["X-Requested-With"], "XMLHttpRequest")
+        self.assertIn(
+            "doType=details&gnmkdm=N253512&layout=default",
+            kw["headers"]["Referer"],
+        )
 
     def test_dead_session_clears_session_and_raises(self):
         c = _Client()
@@ -68,6 +97,36 @@ class CourseSelectRequestTest(unittest.TestCase):
         self.assertIn("教务登录已失效", str(ctx.exception))
         self.assertIsNone(c.jwxt_session)
         self.assertIsNone(c.jwxt_pending)
+
+    def test_detail_dead_session_clears_session_and_raises(self):
+        c = _Client()
+        c.jwxt_session.queue = [
+            _Resp("<html>shell</html>", 200),
+            _Resp("<html>login_slogin</html>", 200),
+        ]
+        with self.assertRaises(DektError):
+            zf.course_index(c)
+        self.assertIsNone(c.jwxt_session)
+        self.assertIsNone(c.jwxt_pending)
+
+    def test_index_http_error_stops_before_detail_post(self):
+        c = _Client()
+        c.jwxt_session.queue = [_Resp("maintenance", 500)]
+        with self.assertRaises(DektError) as ctx:
+            zf.course_index(c)
+        self.assertIn("选课首页加载失败（HTTP 500）", str(ctx.exception))
+        self.assertEqual(len(c.jwxt_session.calls), 1)
+
+    def test_detail_http_error_raises(self):
+        c = _Client()
+        c.jwxt_session.queue = [
+            _Resp("<html>shell</html>", 200),
+            _Resp("maintenance", 502),
+        ]
+        with self.assertRaises(DektError) as ctx:
+            zf.course_index(c)
+        self.assertIn("选课详情加载失败（HTTP 502）", str(ctx.exception))
+        self.assertEqual(len(c.jwxt_session.calls), 2)
 
     def test_offers_post_params_and_parse_json(self):
         c = _Client()
@@ -89,6 +148,26 @@ class CourseSelectRequestTest(unittest.TestCase):
             zf.course_offers(c, {})
         self.assertIn("课程列表解析失败", str(ctx.exception))
 
+    def test_display_http_error_raises(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp("maintenance", 503)
+        with self.assertRaises(DektError) as ctx:
+            zf.course_display(c, {"kklxdm": "1"})
+        self.assertIn("选课轮次加载失败（HTTP 503）", str(ctx.exception))
+
+    def test_read_json_endpoints_reject_http_error_before_parse(self):
+        for fn, what in (
+            (zf.course_offers, "课程列表"),
+            (zf.course_sections, "教学班列表"),
+            (zf.selected_courses, "已选课程"),
+        ):
+            with self.subTest(what=what):
+                c = _Client()
+                c.jwxt_session.next = _Resp(data={"tmpList": []}, status_code=502)
+                with self.assertRaises(DektError) as ctx:
+                    fn(c, {})
+                self.assertIn("%s加载失败（HTTP 502）" % what, str(ctx.exception))
+
     def test_select_returns_raw_body_and_status(self):
         c = _Client()
         c.jwxt_session.next = _Resp("1", 200)
@@ -98,6 +177,13 @@ class CourseSelectRequestTest(unittest.TestCase):
         self.assertEqual(method, "POST")
         self.assertIn("/jwglxt/xsxk/zzxkyzbjk_xkBcZyZzxkYzb.html?gnmkdm=N253512", url)
         self.assertEqual(posted, {"jxb_ids": "TOKEN1"})
+
+    def test_select_keeps_raw_non_2xx_result(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp("flag=-1", 500)
+        body, status = zf.select_course(c, {"jxb_ids": "TOKEN1"})
+        self.assertEqual((body, status), ("flag=-1", 500))
+        self.assertEqual(len(c.jwxt_session.calls), 1, "写操作不能自动重试")
 
 
 class _FakeClient:

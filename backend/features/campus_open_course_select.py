@@ -149,7 +149,7 @@ def open_course_scopes_index(
     current_user: User = Depends(get_current_user_obj),
     db: OrmSession = Depends(get_db),
 ):
-    """服务器模式抢课：读取选课首页 HTML（App 负责解析类别），复用隧道并支持验证码。"""
+    """服务器模式抢课：先 GET 页面壳再 POST 详情，返回详情 HTML（App 解析类别）。"""
     res = _course_call(
         current_user, db, req, lambda c: zf.course_index(c), retry_session=True,
     )
