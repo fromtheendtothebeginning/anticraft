@@ -293,6 +293,32 @@ class GradeRowFieldsTest(unittest.TestCase):
         self.assertEqual(g["xnm"], "2026")
         self.assertEqual(g["xqm"], "3")
 
+    def test_rows_carry_course_info(self):
+        page = {"totalResult": 1, "items": [
+            {"kcmc": "高等数学", "cj": "92", "xf": "4.0", "jd": "4.2",
+             "xnm": "2026", "xqm": "3", "jxb_id": "JXB1", "xh_id": "XH1",
+             "jsxm": "张三;李四", "kch": "B1221031", "jxbmc": "2501387",
+             "kkbmmc": "数学学院"},
+        ]}
+        c = DektClient("u1", 1080, FakeCfg())
+        c.jwxt_session = FakeJwxtSession([page])
+        g = c.fetch_grades("25110001")["grades"][0]
+        self.assertEqual(g["jsxm"], "张三;李四")
+        self.assertEqual(g["kch"], "B1221031")
+        self.assertEqual(g["jxbmc"], "2501387")
+        self.assertEqual(g["kkbmmc"], "数学学院")
+
+    def test_course_code_skips_guid_and_falls_back(self):
+        page = {"totalResult": 1, "items": [
+            {"kcmc": "毛概", "cj": "88",
+             "kch": "385F94B64B058BEFE065E2219BB20201",
+             "kch_id": "B1221004"},
+        ]}
+        c = DektClient("u1", 1080, FakeCfg())
+        c.jwxt_session = FakeJwxtSession([page])
+        g = c.fetch_grades("25110001")["grades"][0]
+        self.assertEqual(g["kch"], "B1221004")
+
     def test_detail_returns_total_when_ids_missing(self):
         c = DektClient("u1", 1080, FakeCfg())
         c.jwxt_session = FakeJwxtSession([])

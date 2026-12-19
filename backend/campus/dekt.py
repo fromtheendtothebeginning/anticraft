@@ -941,6 +941,12 @@ class DektClient:
                 "xqmmc": it.get("xqmmc"),
                 "xnmmc": it.get("xnmmc"),
                 "sfxwkc": it.get("sfxwkc"),
+                # 成绩详情弹层展示用：教师 / 课程号 / 班级号 / 开课学院。
+                "jsxm": it.get("jsxm"),
+                "kch": readable_course_code(
+                    it.get("kch"), it.get("kch_id"), it.get("kcb_id")),
+                "jxbmc": it.get("jxbmc"),
+                "kkbmmc": it.get("kkbmmc"),
                 # 成绩详情（平时/期中/期末）要用这四个内部字段：列表页带回来就不用再查一次
                 "jxb_id": it.get("jxb_id"),
                 "xh_id": it.get("xh_id"),
