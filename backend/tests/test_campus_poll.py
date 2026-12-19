@@ -1,4 +1,5 @@
 # tests/test_campus_poll.py — 校园数据轮询：调度时间、快照合并、单账号采集（全部 mock，不碰 Docker / 学校）
+import copy
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -9,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from unittest.mock import patch
 
 from database import Base
-from models import CampusCred, User
+from models import CampusCred, CampusSnapshot, User
 from campus import snapshot as snap
 from features import campus_poll as poll
 
@@ -59,6 +60,7 @@ class SnapshotStoreTest(unittest.TestCase):
         got = snap.payload(db, 1)
         self.assertEqual(set(got["items"]), {"score", "grades"})
         self.assertIsNotNone(got["fetched_at"])
+        self.assertEqual(got["items"]["grades"]["schema"], 2)
 
         # 只更新 score，grades 保留旧值
         snap.put_items(db, 1, {"score": {"ok": True, "data": {"a": 2}}})
@@ -70,6 +72,29 @@ class SnapshotStoreTest(unittest.TestCase):
         self.assertEqual(set(snap.payload(db, 1)["items"]), {"grades"})
         snap.invalidate(db, 1)
         self.assertEqual(snap.payload(db, 1)["items"], {})
+
+    def test_unversioned_grades_snapshot_is_hidden_until_refreshed(self):
+        db = _Db().session()
+        snap.put_items(db, 1, {
+            "score": {"ok": True, "data": {"a": 1}},
+            "grades": {"ok": True, "data": {"grades": [{"kcmc": "旧"}]}},
+        })
+        row = db.query(CampusSnapshot).filter(CampusSnapshot.user_id == 1).first()
+        items = copy.deepcopy(row.items or {})
+        items["grades"].pop("schema", None)
+        row.items = items
+        db.commit()
+        got = snap.payload(db, 1)["items"]
+        self.assertNotIn("grades", got)
+        self.assertIn("score", got, "其他 kind 不受成绩快照升版影响")
+
+        snap.put_items(db, 1, {
+            "grades": {"ok": True, "data": {"grades": [{"kcmc": "新"}]}},
+        })
+        got = snap.payload(db, 1)["items"]
+        self.assertEqual(got["grades"]["schema"], 2)
+        self.assertEqual(
+            got["grades"]["payload"]["data"]["grades"][0]["kcmc"], "新")
 
 
 class PayloadNormalizeTest(unittest.TestCase):

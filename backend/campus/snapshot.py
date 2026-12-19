@@ -9,6 +9,9 @@ from datetime import datetime, timedelta, timezone
 from models import CampusSnapshot
 
 CN_TZ = timezone(timedelta(hours=8))
+# 每类数据的结构版本：成绩行新增展示字段后升到 v2；无版本/旧版本快照不再返回，
+# 客户端自动回退实时接口，等下一轮轮询写入新版后再恢复命中。
+SCHEMA_VERSIONS = {"grades": 2}
 
 
 def now_iso() -> str:
@@ -33,8 +36,15 @@ def put_items(db, user_id, items: dict, fetched_at: str = None) -> dict:
     if not items:
         return load_items(db, user_id)
     stamp = fetched_at or now_iso()
-    fresh = {kind: {"payload": payload, "fetched_at": stamp}
-             for kind, payload in items.items() if payload is not None}
+    fresh = {}
+    for kind, payload in items.items():
+        if payload is None:
+            continue
+        entry = {"payload": payload, "fetched_at": stamp}
+        schema = SCHEMA_VERSIONS.get(kind)
+        if schema is not None:
+            entry["schema"] = schema
+        fresh[kind] = entry
     row = (db.query(CampusSnapshot)
            .filter(CampusSnapshot.user_id == user_id)
            .with_for_update()
@@ -80,6 +90,13 @@ def payload(db, user_id) -> dict:
     """给 App 的只读快照：items 原样返回，fetched_at 取所有条目里最新的一个。"""
     row = _row(db, user_id)
     items = dict(row.items or {}) if row else {}
+    # 结构版本不符（含旧版无 schema）的条目对客户端不可见。
+    items = {
+        kind: item for kind, item in items.items()
+        if kind not in SCHEMA_VERSIONS
+        or (isinstance(item, dict)
+            and item.get("schema") == SCHEMA_VERSIONS[kind])
+    }
     stamps = [v.get("fetched_at") for v in items.values() if isinstance(v, dict)]
     stamps = [s for s in stamps if s]
     return {"ok": True, "fetched_at": max(stamps) if stamps else None, "items": items}
