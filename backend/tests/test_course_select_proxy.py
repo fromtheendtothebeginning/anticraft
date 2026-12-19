@@ -160,6 +160,7 @@ class CourseSelectRequestTest(unittest.TestCase):
             (zf.course_offers, "课程列表"),
             (zf.course_sections, "教学班列表"),
             (zf.selected_courses, "已选课程"),
+            (zf.selected_sub_classes, "已选子教学班"),
         ):
             with self.subTest(what=what):
                 c = _Client()
@@ -167,6 +168,46 @@ class CourseSelectRequestTest(unittest.TestCase):
                 with self.assertRaises(DektError) as ctx:
                     fn(c, {})
                 self.assertIn("%s加载失败（HTTP 502）" % what, str(ctx.exception))
+
+    def test_sub_class_dialog_posts_form_with_timestamp_query(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp("<form id='ajaxForm'>...</form>", 200)
+        body, status = zf.sub_class_dialog(c, {"jxb_id": "J1", "do_jxb_id": "D1"})
+        self.assertEqual(status, 200)
+        self.assertIn("ajaxForm", body)
+        method, url, posted, kw = c.jwxt_session.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertIn("/jwglxt/xsxk/zzxkyzb_xkZyZzxkYzbZjxb.html?time=", url)
+        self.assertEqual(posted, {"jxb_id": "J1", "do_jxb_id": "D1"})
+        self.assertEqual(kw["headers"]["X-Requested-With"], "XMLHttpRequest")
+        self.assertFalse(kw["allow_redirects"])
+
+    def test_sub_class_dialog_http_error_raises_and_dead_session_clears(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp("maintenance", 500)
+        with self.assertRaises(DektError) as ctx:
+            zf.sub_class_dialog(c, {})
+        self.assertIn("子教学班选择页加载失败（HTTP 500）", str(ctx.exception))
+        c = _Client()
+        c.jwxt_session.next = _Resp("<script>login_slogin</script>", 200)
+        with self.assertRaises(DektError):
+            zf.sub_class_dialog(c, {})
+        self.assertIsNone(c.jwxt_session)
+
+    def test_selected_sub_classes_posts_and_returns_raw_json(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp(
+            data=[{"fjxb_id": "P1", "do_jxb_id": "TOKEN", "xsdm": "01"}]
+        )
+        rows = zf.selected_sub_classes(c, {"jxb_ids": "P1"})
+        self.assertEqual(rows[0]["do_jxb_id"], "TOKEN")
+        method, url, posted, kw = c.jwxt_session.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertIn(
+            "/jwglxt/xsxk/zzxkyzb_cxZkcZzxkYzb.html?gnmkdm=N253512", url
+        )
+        self.assertEqual(posted, {"jxb_ids": "P1"})
+        self.assertEqual(kw["headers"]["Origin"], "https://jwxt.test")
 
     def test_select_returns_raw_body_and_status(self):
         c = _Client()
@@ -184,6 +225,50 @@ class CourseSelectRequestTest(unittest.TestCase):
         body, status = zf.select_course(c, {"jxb_ids": "TOKEN1"})
         self.assertEqual((body, status), ("flag=-1", 500))
         self.assertEqual(len(c.jwxt_session.calls), 1, "写操作不能自动重试")
+
+    def test_drop_returns_raw_body_and_status(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp("1", 200)
+        params = {
+            "kch_id": "K001",
+            "jxb_ids": "DROP-TOKEN",
+            "xkxnm": "2025",
+            "xkxqm": "12",
+            "txbsfrl": "0",
+        }
+        body, status = zf.drop_course(c, params)
+        self.assertEqual((body, status), ("1", 200))
+        method, url, posted, _ = c.jwxt_session.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertIn(
+            "/jwglxt/xsxk/zzxkyzb_tuikBcZzxkYzb.html?gnmkdm=N253512", url
+        )
+        self.assertEqual(posted, params)
+
+    def test_drop_keeps_raw_non_2xx_result_without_retry(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp("flag=-1", 500)
+        body, status = zf.drop_course(c, {"jxb_ids": "DROP-TOKEN"})
+        self.assertEqual((body, status), ("flag=-1", 500))
+        self.assertEqual(len(c.jwxt_session.calls), 1, "写操作不能自动重试")
+
+    def test_drop_defaults_missing_txbsfrl(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp("1", 200)
+        body, status = zf.drop_course(c, {"kch_id": "K001", "jxb_ids": "DROP-TOKEN"})
+        self.assertEqual((body, status), ("1", 200))
+        _, _, posted, _ = c.jwxt_session.calls[0]
+        self.assertEqual(posted["txbsfrl"], "0")
+
+    def test_drop_dead_session_clears_session_and_stops(self):
+        c = _Client()
+        session = c.jwxt_session
+        c.jwxt_session.next = _Resp("<script>login_slogin</script>", 200)
+        with self.assertRaises(DektError) as ctx:
+            zf.drop_course(c, {"jxb_ids": "DROP-TOKEN"})
+        self.assertIn("教务登录已失效", str(ctx.exception))
+        self.assertIsNone(c.jwxt_session)
+        self.assertEqual(len(session.calls), 1, "写操作失败后不能重试")
 
 
 class _FakeClient:

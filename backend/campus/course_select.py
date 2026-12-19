@@ -5,9 +5,12 @@ App 在服务器模式下把已填写的学号 / 统一身份认证密码随请�
 course_select.dart 的同一套规则构造后传上来，服务端只负责走校园网隧道请求教务。
 """
 
+import logging
 import time
 
 from .dekt import DektError, _net, _page_snippet
+
+_drop_log = logging.getLogger("uvicorn.error")
 
 # 选课模块的 gnmkdm（正方 9.0 默认值），与 App 端 zfCourseGnmkdm 保持一致。
 ZF_COURSE_GNMKDM = "N253512"
@@ -17,7 +20,10 @@ _ZF_COURSE_DISPLAY = "/jwglxt/xsxk/zzxkyzb_cxZzxkYzbDisplay.html"
 _ZF_COURSE_LIST = "/jwglxt/xsxk/zzxkyzb_cxZzxkYzbPartDisplay.html"
 _ZF_SELECTED = "/jwglxt/xsxk/zzxkyzb_cxZzxkYzbChoosedDisplay.html"
 _ZF_SELECT = "/jwglxt/xsxk/zzxkyzbjk_xkBcZyZzxkYzb.html"
+_ZF_DROP = "/jwglxt/xsxk/zzxkyzb_tuikBcZzxkYzb.html"
 _ZF_SECTIONS = "/jwglxt/xsxk/zzxkyzbjk_cxJxbWithKchZzxkYzb.html"
+_ZF_SUBCLASS_DIALOG = "/jwglxt/xsxk/zzxkyzb_xkZyZzxkYzbZjxb.html"
+_ZF_SELECTED_SUBCLASSES = "/jwglxt/xsxk/zzxkyzb_cxZkcZzxkYzb.html"
 
 
 def _index_url(client):
@@ -33,6 +39,12 @@ def _details_url(client):
 
 def _post_url(client, path):
     return "%s%s?gnmkdm=%s" % (client.jxw_base, path, ZF_COURSE_GNMKDM)
+
+
+def _dialog_url(client):
+    # 页面 openDjxbWin 用 jQuery dialog.load 发 POST，URL 只带时间戳查询参数。
+    return "%s%s?time=%d" % (
+        client.jxw_base, _ZF_SUBCLASS_DIALOG, int(time.time() * 1000))
 
 
 def _course_headers(client):
@@ -155,6 +167,36 @@ def selected_courses(client, params):
     return _json_response(client, resp, "已选课程")
 
 
+def sub_class_dialog(client, params):
+    """父子教学班选择弹窗（读请求）：返回原始 HTML，由 App 解析。"""
+    _require_session(client)
+    resp = _net("子教学班选择", lambda: client.jwxt_session.post(
+        _dialog_url(client),
+        data=params,
+        headers=_course_headers(client),
+        timeout=30,
+        allow_redirects=False,
+    ))
+    _check_dead(client, resp)
+    if not 200 <= resp.status_code < 300:
+        raise DektError("子教学班选择页加载失败（HTTP %s）" % resp.status_code)
+    return resp.text or "", resp.status_code
+
+
+def selected_sub_classes(client, params):
+    """已选父子教学班的子班行（读请求）：返回原始教务 JSON，由 App 解析。"""
+    _require_session(client)
+    resp = _net("已选子教学班", lambda: client.jwxt_session.post(
+        _post_url(client, _ZF_SELECTED_SUBCLASSES),
+        data=params,
+        headers=_course_headers(client),
+        timeout=30,
+        allow_redirects=False,
+    ))
+    _check_dead(client, resp)
+    return _json_response(client, resp, "已选子教学班")
+
+
 def select_course(client, params):
     """提交一次选课（写操作）：返回 (教务原文, HTTP 状态码)。
 
@@ -168,5 +210,35 @@ def select_course(client, params):
         timeout=30,
         allow_redirects=False,
     ))
+    _check_dead(client, resp)
+    return resp.text, resp.status_code
+
+
+def drop_course(client, params):
+    """提交一次退课（写操作）：返回 (教务原文, HTTP 状态码)。
+
+    成功正文通常为纯文本 1；绝不在这里自动重试或重新登录。
+    """
+    _require_session(client)
+    data = dict(params)
+    if not str(data.get("txbsfrl") or "").strip():
+        # 页面退课固定传 0；旧版 App 取不到该字段时会发空串，这里兜底避免教务拒绝。
+        data["txbsfrl"] = "0"
+    resp = _net("退课提交", lambda: client.jwxt_session.post(
+        _post_url(client, _ZF_DROP),
+        data=data,
+        headers=_course_headers(client),
+        timeout=30,
+        allow_redirects=False,
+    ))
+    body = resp.text or ""
+    headers = getattr(resp, "headers", None) or {}
+    _drop_log.info(
+        "[course-select-drop] upstream status=%s ctype=%s len=%s body=%r",
+        resp.status_code,
+        headers.get("Content-Type", "") if hasattr(headers, "get") else "",
+        len(body),
+        body[:300],
+    )
     _check_dead(client, resp)
     return resp.text, resp.status_code

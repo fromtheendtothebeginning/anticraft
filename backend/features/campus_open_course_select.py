@@ -201,6 +201,40 @@ def open_course_sections(
     return _payload_or_error(res, lambda r: {"ok": True, "data": r})
 
 
+@router.post("/api/campus-open/course-select/sub-classes", tags=["校园开放接口"])
+def open_course_sub_classes(
+    req: CourseSelectRequest,
+    current_user: User = Depends(get_current_user_obj),
+    db: OrmSession = Depends(get_db),
+):
+    """服务器模式抢课：父子教学班选择弹窗（原始 HTML）。"""
+    params = _params(req)
+    res = _course_call(
+        current_user, db, req,
+        lambda c: zf.sub_class_dialog(c, params), retry_session=True,
+    )
+    return _payload_or_error(
+        res, lambda r: {"ok": True, "body": r[0], "status": r[1]})
+
+
+@router.post(
+    "/api/campus-open/course-select/selected-sub-classes",
+    tags=["校园开放接口"],
+)
+def open_course_selected_sub_classes(
+    req: CourseSelectRequest,
+    current_user: User = Depends(get_current_user_obj),
+    db: OrmSession = Depends(get_db),
+):
+    """服务器模式抢课：已选父子教学班的子班行（原始教务 JSON）。"""
+    params = _params(req)
+    res = _course_call(
+        current_user, db, req,
+        lambda c: zf.selected_sub_classes(c, params), retry_session=True,
+    )
+    return _payload_or_error(res, lambda r: {"ok": True, "data": r})
+
+
 @router.post("/api/campus-open/course-select/selected", tags=["校园开放接口"])
 def open_course_selected(
     req: CourseSelectRequest,
@@ -227,6 +261,22 @@ def open_course_select(
     res = _course_call(
         current_user, db, req,
         lambda c: zf.select_course(c, params), retry_session=False,
+        ensure_login=False,
+    )
+    return _payload_or_error(res, lambda r: {"ok": True, "body": r[0], "status": r[1]})
+
+
+@router.post("/api/campus-open/course-select/drop", tags=["校园开放接口"])
+def open_course_drop(
+    req: CourseSelectRequest,
+    current_user: User = Depends(get_current_user_obj),
+    db: OrmSession = Depends(get_db),
+):
+    """服务器模式抢课：提交一次退课（写操作，不登录、不自动重试）。"""
+    params = _params(req)
+    res = _course_call(
+        current_user, db, req,
+        lambda c: zf.drop_course(c, params), retry_session=False,
         ensure_login=False,
     )
     return _payload_or_error(res, lambda r: {"ok": True, "body": r[0], "status": r[1]})
