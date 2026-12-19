@@ -218,6 +218,24 @@ def open_course_sub_classes(
 
 
 @router.post(
+    "/api/campus-open/course-select/sub-class-display",
+    tags=["校园开放接口"],
+)
+def open_course_sub_class_display(
+    req: CourseSelectRequest,
+    current_user: User = Depends(get_current_user_obj),
+    db: OrmSession = Depends(get_db),
+):
+    """服务器模式抢课：父子教学班可选子班列表（原始教务 JSON）。"""
+    params = _params(req)
+    res = _course_call(
+        current_user, db, req,
+        lambda c: zf.sub_class_display(c, params), retry_session=True,
+    )
+    return _payload_or_error(res, lambda r: {"ok": True, "data": r})
+
+
+@router.post(
     "/api/campus-open/course-select/selected-sub-classes",
     tags=["校园开放接口"],
 )

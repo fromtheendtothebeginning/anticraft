@@ -23,6 +23,7 @@ _ZF_SELECT = "/jwglxt/xsxk/zzxkyzbjk_xkBcZyZzxkYzb.html"
 _ZF_DROP = "/jwglxt/xsxk/zzxkyzb_tuikBcZzxkYzb.html"
 _ZF_SECTIONS = "/jwglxt/xsxk/zzxkyzbjk_cxJxbWithKchZzxkYzb.html"
 _ZF_SUBCLASS_DIALOG = "/jwglxt/xsxk/zzxkyzb_xkZyZzxkYzbZjxb.html"
+_ZF_SUBCLASS_DISPLAY = "/jwglxt/xsxk/zzxkyzb_xkZyDisplayZzxkYzbZjxb.html"
 _ZF_SELECTED_SUBCLASSES = "/jwglxt/xsxk/zzxkyzb_cxZkcZzxkYzb.html"
 
 
@@ -42,9 +43,10 @@ def _post_url(client, path):
 
 
 def _dialog_url(client):
-    # 页面 openDjxbWin 用 jQuery dialog.load 发 POST，URL 只带时间戳查询参数。
-    return "%s%s?time=%d" % (
-        client.jxw_base, _ZF_SUBCLASS_DIALOG, int(time.time() * 1000))
+    # 页面 openDjxbWin 用 jQuery dialog.load 发 POST，带时间戳与 gnmkdm。
+    return "%s%s?time=%d&gnmkdm=%s" % (
+        client.jxw_base, _ZF_SUBCLASS_DIALOG, int(time.time() * 1000),
+        ZF_COURSE_GNMKDM)
 
 
 def _course_headers(client):
@@ -181,6 +183,20 @@ def sub_class_dialog(client, params):
     if not 200 <= resp.status_code < 300:
         raise DektError("子教学班选择页加载失败（HTTP %s）" % resp.status_code)
     return resp.text or "", resp.status_code
+
+
+def sub_class_display(client, params):
+    """父子教学班可选子班列表（读请求）：返回原始教务 JSON，由 App 解析。"""
+    _require_session(client)
+    resp = _net("子教学班选项", lambda: client.jwxt_session.post(
+        _post_url(client, _ZF_SUBCLASS_DISPLAY),
+        data=params,
+        headers=_course_headers(client),
+        timeout=30,
+        allow_redirects=False,
+    ))
+    _check_dead(client, resp)
+    return _json_response(client, resp, "子教学班选项")
 
 
 def selected_sub_classes(client, params):

@@ -161,6 +161,7 @@ class CourseSelectRequestTest(unittest.TestCase):
             (zf.course_sections, "教学班列表"),
             (zf.selected_courses, "已选课程"),
             (zf.selected_sub_classes, "已选子教学班"),
+            (zf.sub_class_display, "子教学班选项"),
         ):
             with self.subTest(what=what):
                 c = _Client()
@@ -178,6 +179,7 @@ class CourseSelectRequestTest(unittest.TestCase):
         method, url, posted, kw = c.jwxt_session.calls[0]
         self.assertEqual(method, "POST")
         self.assertIn("/jwglxt/xsxk/zzxkyzb_xkZyZzxkYzbZjxb.html?time=", url)
+        self.assertIn("gnmkdm=N253512", url)
         self.assertEqual(posted, {"jxb_id": "J1", "do_jxb_id": "D1"})
         self.assertEqual(kw["headers"]["X-Requested-With"], "XMLHttpRequest")
         self.assertFalse(kw["allow_redirects"])
@@ -193,6 +195,25 @@ class CourseSelectRequestTest(unittest.TestCase):
         with self.assertRaises(DektError):
             zf.sub_class_dialog(c, {})
         self.assertIsNone(c.jwxt_session)
+
+    def test_sub_class_display_posts_and_returns_raw_json(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp(
+            data=[
+                {"rwn1": "1", "xsdm": "01", "jxb_id": "P1", "do_jxb_id": "DP"},
+                {"rwn1": "2", "xsdm": "02", "xsmc": "实验", "jxb_id": "C1", "do_jxb_id": "DC"},
+            ]
+        )
+        rows = zf.sub_class_display(c, {"jxb_id": "DP", "jxbzls": "2"})
+        self.assertEqual([r["jxb_id"] for r in rows], ["P1", "C1"])
+        method, url, posted, kw = c.jwxt_session.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertIn(
+            "/jwglxt/xsxk/zzxkyzb_xkZyDisplayZzxkYzbZjxb.html?gnmkdm=N253512",
+            url,
+        )
+        self.assertEqual(posted, {"jxb_id": "DP", "jxbzls": "2"})
+        self.assertEqual(kw["headers"]["Origin"], "https://jwxt.test")
 
     def test_selected_sub_classes_posts_and_returns_raw_json(self):
         c = _Client()
