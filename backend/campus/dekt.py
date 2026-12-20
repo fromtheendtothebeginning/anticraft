@@ -50,6 +50,12 @@ class DektError(Exception):
     pass
 
 
+def is_captcha_error(message):
+    """只有验证码本身被拒才值得换一张重试；账号/密码错误不能反复提交。"""
+    text = str(message or "")
+    return "验证码" in text and not any(w in text for w in ("密码", "账号", "用户名"))
+
+
 class DektNetworkError(DektError):
     """连不上校园主机（连接被拒 / 代理错误 / TLS 失败）：与「登录态失效」区分开——
     前者要重建隧道，后者只要重新登录。上层据此选自愈动作（见 features/campus_open.py）。"""
@@ -139,7 +145,9 @@ class DektClient:
         self.jwxt_session = None
         self.jwxt_pending = None
         self.pending_kind = None
-        self.lock = threading.Lock()
+        # 登录流程会组合调用 prepare_jwxt_login → prepare_login → adopt_jwxt_via_cas，
+        # 用可重入锁避免同一线程在嵌套调用里自锁。
+        self.lock = threading.RLock()
 
     def _http(self):
         s = requests.Session()
@@ -167,6 +175,20 @@ class DektClient:
             return m.group(1)
         m = re.search(r'pwdDefaultEncryptSalt\s*=\s*["\']([^"\']+)["\']', html)
         return m.group(1) if m else ""
+
+    @staticmethod
+    def _cas_error_text(html):
+        """取 CAS 登录失败页上的具体文案（验证码错与账号密码错的后续处理不同）。"""
+        for ident in ("msg", "errorMsg", "cpatchaError", "captchaError",
+                      "passwordError", "usernameError", "loginError"):
+            m = re.search(
+                r'<[^>]*id="%s"[^>]*>(.*?)</(?:span|div)>' % re.escape(ident),
+                html or "", re.S | re.I)
+            if m:
+                tip = re.sub(r'<[^>]+>', '', m.group(1)).strip()
+                if tip:
+                    return tip
+        return ""
 
     @staticmethod
     def _wisedu_aes(text, salt):
@@ -305,10 +327,7 @@ class DektClient:
                 self.pending = None
             cu = _net("统一身份认证", lambda: s.get(self.current_user, timeout=30))
             if '"code":0' not in cu.text:
-                err = ""
-                m = re.search(r'id="msg"[^>]*>(.*?)</(?:span|div)>', resp.text, re.S)
-                if m:
-                    err = m.group(1).strip()
+                err = self._cas_error_text(resp.text)
                 raise DektError(err or "统一认证登录失败（验证码错误或账号密码错误）")
             self.session = s
             self.student_id = student_id
@@ -790,8 +809,8 @@ class DektClient:
             "Origin": self.jxw_base,
         }
 
-    def prepare_jwxt_login(self, student_id, password):
-        """准备教务系统(jwxt)登录：抓 csrftoken + 公钥加密密码 + 验证码"""
+    def _prepare_jwxt_native_login(self, student_id, password):
+        """无统一认证配置时兼容正方原生账号密码登录（SIT 不走这条路）。"""
         with self.lock:
             # 用户的学号 / 密码可能由 App 请求带入并变化：换了人就必须丢掉旧登录态，
             # 否则会复用上一个账号的教务会话去查/选课。
@@ -828,8 +847,8 @@ class DektClient:
             self.pending_kind = "jwxt"
             return pending
 
-    def complete_jwxt_login(self, student_id, captcha, pending=None):
-        """用验证码完成教务系统登录（pending 语义同 complete_login）"""
+    def _complete_jwxt_native_login(self, student_id, captcha, pending=None):
+        """完成无统一认证配置时的正方原生账号密码登录。"""
         with self.lock:
             p = pending or self.jwxt_pending
             if p is None:
@@ -865,6 +884,35 @@ class DektClient:
                         err = m2.group(0).strip()
                 raise DektError(err or "教务登录失败（验证码错误或账号密码错误）")
             self.jwxt_session = p.http
+
+    def prepare_jwxt_login(self, student_id, password):
+        """准备进入教务：先登录统一认证，再经 SSO 换教务会话。
+
+        返回统一认证的待完成验证码（PendingLogin）；已登录则直接换票并返回 None。
+        不把统一身份认证密码提交给正方教务的原生登录表单。
+        """
+        if not self.auth_base:
+            return self._prepare_jwxt_native_login(student_id, password)
+        with self.lock:
+            if self.jwxt_session is not None and self.student_id == student_id \
+                    and self._password == password:
+                return None
+            pending = self.prepare_login(student_id, password)
+            if pending is not None:
+                return pending
+            self.adopt_jwxt_via_cas()
+            return None
+
+    def complete_jwxt_login(self, student_id, captcha, pending=None):
+        """用统一认证验证码完成 CAS 登录，随后换票建立教务会话。
+
+        pending 语义同 complete_login：AI 自动识码会显式传入，手动输入省略。
+        """
+        if not self.auth_base:
+            return self._complete_jwxt_native_login(student_id, captcha, pending)
+        with self.lock:
+            self.complete_login(student_id, captcha, pending=pending)
+            self.adopt_jwxt_via_cas()
 
     def adopt_jwxt_via_cas(self):
         """用已登录的统一认证会话，经学校门户→教务单点入口接管教务会话。

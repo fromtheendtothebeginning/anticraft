@@ -1,12 +1,14 @@
 # tests/test_course_select_proxy.py — 服务器模式代理抢课（全部 mock，不连教务 / 不连数据库）
+import json
 import unittest
 import threading
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi import HTTPException
 
 from campus import course_select as zf
-from campus.dekt import DektClient, DektError
+from campus.dekt import DektClient, DektError, is_captcha_error
 
 
 class _Resp:
@@ -494,6 +496,132 @@ class CourseProxyHelperTest(unittest.TestCase):
 
 
 class BackendLoginConsistencyTest(unittest.TestCase):
+    def test_prepare_jwxt_login_logs_in_cas_then_adopts_without_native_form(self):
+        c = object.__new__(DektClient)
+        c.lock = threading.RLock()
+        c.auth_base = "https://auth.test/authserver"
+        c.jwxt_session = None
+        c.student_id = None
+        c._password = ""
+        calls = []
+        pending = object()
+        c.prepare_login = lambda sid, pwd: calls.append(("cas", sid, pwd)) or pending
+        c.adopt_jwxt_via_cas = lambda: calls.append(("adopt",))
+        c._prepare_jwxt_native_login = lambda *a: self.fail("不能提交教务原生登录表单")
+
+        out = c.prepare_jwxt_login("20260001", "unified-pw")
+
+        self.assertIs(out, pending)
+        self.assertEqual(calls, [("cas", "20260001", "unified-pw")])
+
+        # CAS 已经登录（无验证码）时，直接换教务票，不再走原生登录。
+        calls.clear()
+        c.prepare_login = lambda sid, pwd: calls.append(("cas", sid, pwd)) or None
+        out = c.prepare_jwxt_login("20260001", "unified-pw")
+        self.assertIsNone(out)
+        self.assertEqual(calls, [
+            ("cas", "20260001", "unified-pw"),
+            ("adopt",),
+        ])
+
+    def test_complete_jwxt_login_finishes_cas_before_adopting(self):
+        c = object.__new__(DektClient)
+        c.lock = threading.RLock()
+        c.auth_base = "https://auth.test/authserver"
+        calls = []
+        pending = object()
+        c.complete_login = lambda sid, captcha, pending=None: calls.append(
+            ("cas", sid, captcha, pending))
+        c.adopt_jwxt_via_cas = lambda: calls.append(("adopt",))
+        c._complete_jwxt_native_login = lambda *a: self.fail("不能提交教务原生登录表单")
+
+        c.complete_jwxt_login("20260001", "1234", pending=pending)
+
+        self.assertEqual(calls, [
+            ("cas", "20260001", "1234", pending),
+            ("adopt",),
+        ])
+
+    def test_jwxt_captcha_payload_identifies_unified_auth(self):
+        import features.campus_open as mod
+
+        resp = mod._need_captcha_payload(mod._NeedCaptcha(
+            "jwxt", b"img", captcha_for="unified_auth"))
+        body = json.loads(resp.body)
+        self.assertEqual(body["mode"], "jwxt")
+        self.assertEqual(body["captcha_for"], "unified_auth")
+
+        legacy = json.loads(mod._need_captcha_payload(mod._NeedCaptcha("jwxt", b"img")).body)
+        self.assertNotIn("captcha_for", legacy)
+
+    def test_auto_login_does_not_repeat_wrong_password(self):
+        import features.campus_open as mod
+
+        class _Client:
+            auth_base = "https://auth.test/authserver"
+            student_id = None
+            _password = ""
+            jwxt_session = None
+
+            def __init__(self):
+                self.prepares = 0
+
+            def prepare_jwxt_login(self, sid, pwd):
+                self.prepares += 1
+                return SimpleNamespace(captcha=b"img")
+
+            def complete_jwxt_login(self, sid, captcha, pending=None):
+                raise DektError("用户名或密码错误")
+
+        c = _Client()
+        sess = SimpleNamespace(student_id="20260001", password="unified-pw")
+        cred = SimpleNamespace(auto_captcha=True)
+        with patch.object(mod.cs, "_resolve_vision_model", return_value=object()), \
+                patch.object(mod.cs, "_ai_solve_captcha", return_value="1234"):
+            with self.assertRaises(HTTPException) as ctx:
+                mod._auto_login(c, sess, cred, 1, None, "jwxt")
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("用户名或密码错误", ctx.exception.detail)
+        self.assertEqual(c.prepares, 1)
+
+    def test_only_captcha_error_is_retryable(self):
+        self.assertTrue(is_captcha_error("无效的验证码"))
+        self.assertFalse(is_captcha_error("用户名或密码错误"))
+        self.assertFalse(is_captcha_error("统一认证登录失败（验证码错误或账号密码错误）"))
+
+    def test_cas_error_text_reads_specific_fields(self):
+        self.assertEqual(DektClient._cas_error_text(
+            '<span id="errorMsg" style="display:none">无效的验证码</span>'), "无效的验证码")
+        self.assertEqual(DektClient._cas_error_text(
+            '<div><span id="usernameError">用户名或密码错误</span></div>'), "用户名或密码错误")
+        self.assertEqual(DektClient._cas_error_text("<html>no error</html>"), "")
+
+    def test_legacy_auto_captcha_does_not_retry_wrong_password(self):
+        import features.campus_service as cs
+
+        class _Client:
+            student_id = None
+            _password = ""
+
+            def __init__(self):
+                self.completes = 0
+
+            def complete_jwxt_login(self, sid, captcha, pending=None):
+                self.completes += 1
+                raise DektError("用户名或密码错误")
+
+        c = _Client()
+        sess = SimpleNamespace(student_id="20260001")
+        req = SimpleNamespace(xnm="", xqm="", codetype="O5")
+        with patch.object(cs, "_resolve_vision_model", return_value=object()), \
+                patch.object(cs, "_ai_solve_captcha", return_value="1234"):
+            with self.assertRaises(HTTPException) as ctx:
+                cs._auto_captcha_flow(
+                    c, sess, 1, None, "grades",
+                    lambda: SimpleNamespace(captcha=b"img"), req)
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(c.completes, 1)
+
     def test_credential_change_resets_all_login_states(self):
         c = object.__new__(DektClient)
         c.student_id = "old"

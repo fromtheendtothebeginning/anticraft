@@ -49,7 +49,7 @@ from features.campus_service import (  # noqa: E402  复用校园服务的会话
     _VpnConnecting, _connected_client, _safe_prepare, _b64,
     _load_cred, _resolve_vision_model, _ai_solve_captcha, _log,
 )
-from campus.dekt import DektError
+from campus.dekt import DektError, is_captcha_error
 
 
 class TtImportRequest(BaseModel):
@@ -85,6 +85,8 @@ def _auto_captcha_jwxt(client, sess, user_id, db, prepare, fetch, attempts=2):
             client.complete_jwxt_login(sess.student_id, text, pending=pending)
         except DektError as e:
             _log(f"timetable auto captcha rejected: {str(e)[:120]}")
+            if not is_captcha_error(str(e)):
+                raise HTTPException(status_code=400, detail=str(e))
             continue  # 验证码被拒 → 换一张新码再试
         except Exception as e:
             _log(f"timetable auto captcha login failed: {str(e)[:150]}")

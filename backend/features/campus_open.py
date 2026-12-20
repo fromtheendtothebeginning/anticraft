@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session as OrmSession
 
 from campus import snapshot as snap
-from campus.dekt import DektError, DektNetworkError
+from campus.dekt import DektError, DektNetworkError, is_captcha_error
 from campus.ecard import EcardClient
 from database import get_db
 from deps import _log, _mask_sid, get_current_user_obj
@@ -53,18 +53,23 @@ class _Connecting(Exception):
 
 def _need_captcha_payload(e):
     """need_captcha 的统一应答：取一张新验证码交回客户端弹手动输入框（与网站站内流程同款）"""
+    body = {"need_captcha": True, "mode": e.mode,
+            "captcha_base64": cs._b64(e.captcha)}
+    if getattr(e, "captcha_for", None):
+        body["captcha_for"] = e.captcha_for
     return JSONResponse(status_code=200,
-                        content={"need_captcha": True, "mode": e.mode,
-                                 "captcha_base64": cs._b64(e.captcha)})
+                        content=body)
 
 
 class _NeedCaptcha(Exception):
     """登录需要验证码但无法自动识别（未开 AI 识码 / 未配识图模型 / 识图失败）：
     各数据接口转成 need_captcha 让客户端手动输入，提交走 POST /api/campus-open/captcha"""
 
-    def __init__(self, mode, captcha):
+    def __init__(self, mode, captcha, captcha_for=None):
         self.mode = mode
         self.captcha = captcha  # 验证码图片 bytes
+        # mode=jwxt 现在先完成统一认证再换票，提示语要说清楚是哪套系统的验证码。
+        self.captcha_for = captcha_for
 
 
 def _connecting():
@@ -126,11 +131,14 @@ def _auto_login(client, sess, cred, user_id, db, mode):
 
     mode: "xg"=学工统一身份认证（分数/活动），"jwxt"=教务系统（成绩/课表/考试）。
     """
-    if (client.session if mode == "xg" else client.jwxt_session) is not None:
+    same_cred = (getattr(client, "student_id", None) == sess.student_id
+                 and getattr(client, "_password", "") == sess.password)
+    if same_cred and (client.session if mode == "xg" else client.jwxt_session) is not None:
         return client
     prepare = client.prepare_login if mode == "xg" else client.prepare_jwxt_login
     complete = client.complete_login if mode == "xg" else client.complete_jwxt_login
     name = "统一身份认证" if mode == "xg" else "教务系统"
+    captcha_for = ("unified_auth" if mode == "jwxt" and client.auth_base else None)
     if cred.auto_captcha:
         vision = cs._resolve_vision_model(poll_vision_user(user_id), db)
         if vision:
@@ -151,6 +159,9 @@ def _auto_login(client, sess, cred, user_id, db, mode):
                     return client
                 except DektError as e:
                     _log(f"campus-open {name}登录重试: {str(e)[:120]}")
+                    # 验证码错才换一张再试；密码/账号错或换票失败立即返回，避免重复失败登录。
+                    if not is_captcha_error(str(e)):
+                        raise HTTPException(status_code=400, detail=str(e))
     # 手动兜底：被登录尝试消耗过的验证码不能退回，取一张全新的交回客户端
     try:
         pending = prepare(sess.student_id, sess.password)
@@ -160,7 +171,7 @@ def _auto_login(client, sess, cred, user_id, db, mode):
         return client
     if not pending.captcha:
         raise HTTPException(status_code=502, detail="登录验证码获取失败，请稍后重试")
-    raise _NeedCaptcha(mode, pending.captcha)
+    raise _NeedCaptcha(mode, pending.captcha, captcha_for=captcha_for)
 
 
 def _tunnel_client(current_user, db, mode):

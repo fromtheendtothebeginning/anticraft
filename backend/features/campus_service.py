@@ -19,6 +19,7 @@ from campus import snapshot as snap
 from database import get_db
 from deps import _log, _mask_sid, ai_vision_text, get_current_user_obj
 from models import AiKey, AiSetting, CampusCred, User
+from campus.dekt import DektError, DektManager, is_captcha_error
 
 router = APIRouter()
 
@@ -38,7 +39,6 @@ def _get_managers():
         failed = _singletons is not None and "error" in _singletons
         if _singletons is None or (failed and time.monotonic() - _init_failed_at >= _INIT_RETRY_SECONDS):
             from campus.config import Config
-            from campus.dekt import DektManager
             from campus.docker_mgr import DockerManager
             from campus.sessions import SessionManager
 
@@ -381,6 +381,11 @@ def _try_auto_captcha(client, sess, captcha_b64, kind, user_id, db, pending=None
             client.complete_login(sess.student_id, captcha_text, pending=pending)
             data = {"score": client.fetch_score(sess.student_id)}
         return {"ok": True, "data": data, "student_id": client.student_id, "auto_captcha_used": True}
+    except DektError as e:
+        if not is_captcha_error(str(e)):
+            raise
+        _log(f"campus auto captcha login failed: {str(e)[:150]}")
+        return None
     except Exception as e:
         # AI 识别的验证码错误 → 让前端弹出手动验证码框
         _log(f"campus auto captcha login failed: {str(e)[:150]}")
@@ -405,9 +410,12 @@ def _auto_captcha_flow(client, sess, user_id, db, kind, prepare, req, attempts=2
         pending = _safe_prepare(client, prepare)
         if pending is None:
             return None, None
-        r = _try_auto_captcha(client, sess, pending.captcha, kind, user_id, db,
-                              pending=pending,
-                              xnm=req.xnm, xqm=req.xqm, codetype=req.codetype)
+        try:
+            r = _try_auto_captcha(client, sess, pending.captcha, kind, user_id, db,
+                                  pending=pending,
+                                  xnm=req.xnm, xqm=req.xqm, codetype=req.codetype)
+        except DektError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         if r is not None:
             return r, None
     return None, (_safe_prepare(client, prepare) or pending)
@@ -520,7 +528,6 @@ def campus_login(req: LoginRequest, current_user: User = Depends(get_current_use
 
 
 def _safe_prepare(client, fn):
-    from campus.dekt import DektError
     try:
         return fn()
     except DektError as e:
