@@ -25,6 +25,8 @@ _ZF_SECTIONS = "/jwglxt/xsxk/zzxkyzbjk_cxJxbWithKchZzxkYzb.html"
 _ZF_SUBCLASS_DIALOG = "/jwglxt/xsxk/zzxkyzb_xkZyZzxkYzbZjxb.html"
 _ZF_SUBCLASS_DISPLAY = "/jwglxt/xsxk/zzxkyzb_xkZyDisplayZzxkYzbZjxb.html"
 _ZF_SELECTED_SUBCLASSES = "/jwglxt/xsxk/zzxkyzb_cxZkcZzxkYzb.html"
+_ZF_CLASS_TIMETABLE = "/jwglxt/kbdy/bjkbdy_cxBjKb.html"
+_ZF_CLASS_TIMETABLE_GNMKDM = "N214505"
 
 
 def _index_url(client):
@@ -153,6 +155,28 @@ def course_sections(client, params):
     ))
     _check_dead(client, resp)
     return _json_response(client, resp, "教学班列表")
+
+
+def class_recommended_timetable(client, params):
+    """行政班推荐课表（原始教务 JSON，由 App 解析；不是个人已选课表）。"""
+    _require_session(client)
+    path = "%s?gnmkdm=%s" % (_ZF_CLASS_TIMETABLE, _ZF_CLASS_TIMETABLE_GNMKDM)
+    url = "%s%s" % (client.jxw_base, path)
+    def request():
+        return client.jwxt_session.post(
+            url,
+            data=params,
+            headers={
+                "Referer": url,
+                "X-Requested-With": "XMLHttpRequest",
+                "Origin": client.jxw_base,
+            },
+            timeout=30,
+            allow_redirects=False,
+        )
+    resp = _net("班级推荐课表", request)
+    _check_dead(client, resp)
+    return _json_response(client, resp, "班级推荐课表")
 
 
 def selected_courses(client, params):

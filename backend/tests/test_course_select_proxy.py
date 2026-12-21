@@ -143,6 +143,35 @@ class CourseSelectRequestTest(unittest.TestCase):
         self.assertEqual(kw["headers"]["X-Requested-With"], "XMLHttpRequest")
         self.assertEqual(kw["headers"]["Origin"], "https://jwxt.test")
 
+    def test_class_recommended_timetable_posts_actual_endpoint_and_returns_json(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp(data={"kbList": [{"kcmc": "JAVA程序设计", "jxbmc": "2650889"}]})
+        params = {
+            "xnm": "2026", "xqm": "12", "njdm_id": "2025",
+            "zyh_id": "ZY", "bh_id": "BH",
+            "tjkbzdm": "1", "tjkbzxsdm": "0",
+        }
+        data = zf.class_recommended_timetable(c, params)
+        self.assertEqual(data["kbList"][0]["jxbmc"], "2650889")
+        method, url, posted, kw = c.jwxt_session.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertEqual(
+            url,
+            "https://jwxt.test/jwglxt/kbdy/bjkbdy_cxBjKb.html?gnmkdm=N214505",
+        )
+        self.assertEqual(posted, params)
+        self.assertEqual(kw["headers"]["Referer"], url)
+        self.assertEqual(kw["headers"]["X-Requested-With"], "XMLHttpRequest")
+        self.assertEqual(kw["headers"]["Origin"], "https://jwxt.test")
+        self.assertFalse(kw["allow_redirects"])
+
+    def test_class_recommended_timetable_dead_session_clears(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp("<script>login_slogin</script>", 200)
+        with self.assertRaises(DektError):
+            zf.class_recommended_timetable(c, {"bh_id": "BH"})
+        self.assertIsNone(c.jwxt_session)
+
     def test_non_json_response_raises_parse_error(self):
         c = _Client()
         c.jwxt_session.next = _Resp("<html>系统维护</html>", 200)
@@ -164,6 +193,7 @@ class CourseSelectRequestTest(unittest.TestCase):
             (zf.selected_courses, "已选课程"),
             (zf.selected_sub_classes, "已选子教学班"),
             (zf.sub_class_display, "子教学班选项"),
+            (zf.class_recommended_timetable, "班级推荐课表"),
         ):
             with self.subTest(what=what):
                 c = _Client()
