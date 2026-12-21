@@ -283,6 +283,21 @@ def open_course_selected(
     return _payload_or_error(res, lambda r: {"ok": True, "data": r})
 
 
+@router.post("/api/campus-open/course-select/screened-out", tags=["校园开放接口"])
+def open_course_screened_out(
+    req: CourseSelectRequest,
+    current_user: User = Depends(get_current_user_obj),
+    db: OrmSession = Depends(get_db),
+):
+    """服务器模式：被筛课程（教务筛除结果专门查询的原始 JSON）。"""
+    params = _params(req)
+    res = _course_call(
+        current_user, db, req,
+        lambda c: zf.screened_out_courses(c, params), retry_session=True,
+    )
+    return _payload_or_error(res, lambda r: {"ok": True, "data": r})
+
+
 @router.post("/api/campus-open/course-select/select", tags=["校园开放接口"])
 def open_course_select(
     req: CourseSelectRequest,

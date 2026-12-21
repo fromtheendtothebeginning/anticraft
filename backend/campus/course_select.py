@@ -27,6 +27,8 @@ _ZF_SUBCLASS_DISPLAY = "/jwglxt/xsxk/zzxkyzb_xkZyDisplayZzxkYzbZjxb.html"
 _ZF_SELECTED_SUBCLASSES = "/jwglxt/xsxk/zzxkyzb_cxZkcZzxkYzb.html"
 _ZF_CLASS_TIMETABLE = "/jwglxt/kbdy/bjkbdy_cxBjKb.html"
 _ZF_CLASS_TIMETABLE_GNMKDM = "N214505"
+_ZF_SCREENED_OUT = "/jwglxt/xsxk/tjxkyzb_cxSxResultTjxkYzb.html"
+ZF_SCREENED_OUT_GNMKDM = "N253513"
 
 
 def _index_url(client):
@@ -191,6 +193,29 @@ def selected_courses(client, params):
     ))
     _check_dead(client, resp)
     return _json_response(client, resp, "已选课程")
+
+
+def screened_out_courses(client, params):
+    """被筛课程（教务「筛除结果查询」专门页面，原始 JSON，由 App 解析）。"""
+    _require_session(client)
+    ms = int(time.time() * 1000)
+    path_url = "%s%s" % (client.jxw_base, _ZF_SCREENED_OUT)
+    page_url = "%s?gnmkdm=%s" % (path_url, ZF_SCREENED_OUT_GNMKDM)
+    url = "%s?doType=query&gnmkdm=%s&_=%d" % (
+        path_url, ZF_SCREENED_OUT_GNMKDM, ms)
+    resp = _net("筛除结果查询", lambda: client.jwxt_session.post(
+        url,
+        data=params,
+        headers={
+            "Referer": page_url,
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": client.jxw_base,
+        },
+        timeout=30,
+        allow_redirects=False,
+    ))
+    _check_dead(client, resp)
+    return _json_response(client, resp, "筛除结果查询")
 
 
 def sub_class_dialog(client, params):

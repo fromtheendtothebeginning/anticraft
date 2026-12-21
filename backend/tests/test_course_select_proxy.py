@@ -191,6 +191,7 @@ class CourseSelectRequestTest(unittest.TestCase):
             (zf.course_offers, "课程列表"),
             (zf.course_sections, "教学班列表"),
             (zf.selected_courses, "已选课程"),
+            (zf.screened_out_courses, "筛除结果查询"),
             (zf.selected_sub_classes, "已选子教学班"),
             (zf.sub_class_display, "子教学班选项"),
             (zf.class_recommended_timetable, "班级推荐课表"),
@@ -201,6 +202,34 @@ class CourseSelectRequestTest(unittest.TestCase):
                 with self.assertRaises(DektError) as ctx:
                     fn(c, {})
                 self.assertIn("%s加载失败（HTTP 502）" % what, str(ctx.exception))
+
+    def test_screened_out_uses_dedicated_page_and_ignores_zero_totals(self):
+        c = _Client()
+        c.jwxt_session.next = _Resp(data={
+            "totalCount": 0, "totalPage": 0, "currentResult": 0,
+            "items": [{"kch": "K009", "kcmc": "大学体育", "jxbmc": "大学体育02班"}],
+        })
+        params = {
+            "_search": "false", "nd": "1", "page": "1", "rows": "1500",
+            "sidx": "", "sord": "asc",
+        }
+        data = zf.screened_out_courses(c, params)
+        self.assertEqual(data["totalCount"], 0)
+        self.assertEqual(data["items"][0]["kch"], "K009")
+        method, url, posted, kw = c.jwxt_session.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertIn(
+            "/jwglxt/xsxk/tjxkyzb_cxSxResultTjxkYzb.html?doType=query&gnmkdm=N253513&_",
+            url,
+        )
+        self.assertEqual(posted, params)
+        self.assertEqual(
+            kw["headers"]["Referer"],
+            "https://jwxt.test/jwglxt/xsxk/tjxkyzb_cxSxResultTjxkYzb.html?gnmkdm=N253513",
+        )
+        self.assertEqual(kw["headers"]["X-Requested-With"], "XMLHttpRequest")
+        self.assertEqual(kw["headers"]["Origin"], "https://jwxt.test")
+        self.assertFalse(kw["allow_redirects"])
 
     def test_sub_class_dialog_posts_form_with_timestamp_query(self):
         c = _Client()
