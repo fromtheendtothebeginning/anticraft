@@ -7,6 +7,8 @@ import Reveal from '../components/Reveal'
 import { ContactIcon } from '../components/Icons'
 import { t } from '../i18n'
 
+const icpNumber = import.meta.env.VITE_ICP_NUMBER?.trim()
+
 export default function HomePage() {
   const [mounted, setMounted] = useState(false)
   const [recentProjects, setRecentProjects] = useState([])
@@ -204,6 +206,16 @@ export default function HomePage() {
           <p className="footer-copyright">
             © {new Date().getFullYear()} <strong>anticraft</strong> · 逆匠
           </p>
+          {icpNumber && (
+            <a
+              className="footer-icp"
+              href="https://beian.miit.gov.cn/"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {icpNumber}
+            </a>
+          )}
           <p className="footer-motto">{t('home.footer.motto')}</p>
         </div>
       </footer>
